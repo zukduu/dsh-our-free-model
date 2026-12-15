@@ -22,7 +22,9 @@ import { toChatMessages, toClaudeMessages, toResponseInput, toToolDefs, repairTo
 import { CODE, UpstreamError, postStreamed } from './http.js'
 import { postSealedStreamed } from './eac.js'
 import { postKiloStreamed } from './kilo.js'
-import { postAggregateStreamed, postCompatibleStreamed, isAggregateEntry } from './aggregate.js'
+import net from 'node:net'
+import { c10Fault } from './forward.js'
+import { postAggregateStreamed, postCompatibleStreamed, isAggregateEntry, resolveProvider } from './aggregate.js'
 import { finishReason, readStream, sanitizeUsage, windowTokens } from './stream.js'
 import { DEFAULT_LEVEL, MIN_BUDGET, budgetFor, defaultEffortFor, effortPatchFor, effortsFor, hasDeclaredEffortMenu, resolveLevel } from './effort.js'
 import { createChannel } from './channel.js'
@@ -31,7 +33,6 @@ import { isEacEntry, isKiloEntry, isExtensionEntry } from './catalog.js'
 import { isComboEntry, comboChain } from './combos.js'
 import { applyTokenSavers, saverConfig } from './token-saver.js'
 import { classifyFailure, describeVerdict, shouldAdvance } from './route/classify.js'
-import { FALLBACK_IMAGE_PRICING } from './image-pricing.js'
 import { isSubscriptionEntry, subscriptionChunks } from './subscription-adapter.js'
 
 /**
@@ -51,6 +52,21 @@ import { isSubscriptionEntry, subscriptionChunks } from './subscription-adapter.
  * thinks for a minute while streaming its thoughts keeps resetting the clock.
  */
 const CHAIN_SILENCE_MS = 25_000
+
+/** Recognize request images, including tool-result content and compatible API blocks. */
+function* requestImages(content) {
+  if (Array.isArray(content)) {
+    for (const part of content) yield* requestImages(part)
+  } else if (content !== null && typeof content === 'object' && content.offloaded !== true) {
+    if (content.type === 'image' || content.type === 'image_url' || content.type === 'input_image'
+      || content.image_url !== undefined) yield content
+    else yield* requestImages(content.content)
+  }
+}
+
+function hasRequestImage(content) {
+  return !requestImages(content).next().done
+}
 
 /** Distinguishes "the watchdog fired" from a row the iterator really produced. */
 const SILENT_CANDIDATE = Symbol('ofm-silent-candidate')
@@ -75,8 +91,232 @@ async function nextOrSilence(iterator, ms) {
   }
 }
 
+export const C10_CLOUD_VISION = 'nvidia_nim/minimaxai/minimax-m3.1-flash'
+const C10_CLOUD_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
+const C10_MAX_IMAGE_BYTES = 131072
+
+function c10Target(entry) {
+  return isAggregateEntry(entry) && (entry.id === C10_CLOUD_VISION || entry.c10Local === true)
+}
+
+export function c10VisionFor(entry, aggregate) {
+  if (!c10Target(entry)) return null
+  if (entry.visionEvidence !== true) return entry.visionEvidence ?? null
+  try {
+    const target = resolveProvider(aggregate, entry.providerId)
+    return entry.id === C10_CLOUD_VISION ? target.chatUrl === C10_CLOUD_CHAT_URL : target.managedLocal
+  } catch {
+    return false
+  }
+}
+
+function isC10LocalVision(entry, aggregate) {
+  return entry.c10Local === true && c10VisionFor(entry, aggregate) === true
+}
+
+// null keeps the legacy capability rules for groups outside C10.
+export function c10ComboVisionFor(entry, snapshot) {
+  if (!isComboEntry(entry)) return null
+  const leaves = comboChain(entry, snapshot.catalog, { peek: true })
+  if (!leaves.some(c10Target)) return null
+  return leaves.every(row => isC10LocalVision(row, snapshot.settings?.aggregate))
+}
+
+function c10ImageAllowed(value, allowHttps) {
+  if (typeof value !== 'string') return false
+  if (value.startsWith('data:')) {
+    if (value.length > 23 + 4 * Math.ceil(C10_MAX_IMAGE_BYTES / 3)) return false
+    const match = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value)
+    if (!match || match[2].length % 4 !== 0) return false
+    const bytes = Buffer.from(match[2], 'base64')
+    if (bytes.length > C10_MAX_IMAGE_BYTES || bytes.toString('base64') !== match[2]) return false
+    return match[1] === 'png' ? bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+      : bytes.subarray(0, 3).toString('hex') === 'ffd8ff'
+  }
+  const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1]
+  if (!allowHttps || !authority || authority.includes('@') || /[\s\x00-\x1f\x7f\\]/u.test(value)) return false
+  try {
+    const url = new URL(value)
+    const host = url.hostname.replace(/\.$/, '')
+    return !url.username && !url.password && !net.isIP(host) && !host.startsWith('[') && host.includes('.')
+      && !/\.(?:localhost|local|localdomain|internal|lan|home|corp|test|invalid|onion|arpa|example)$/.test(host)
+  } catch {
+    return false
+  }
+}
+
+export function assertC10Vision(entry, snapshot, messages, { resolveHostImages = false } = {}) {
+  const images = (Array.isArray(messages) ? messages : []).flatMap(message =>
+    Array.from(requestImages(message), part => ({ role: message.role, part })))
+  if (images.length === 0) return false
+  const combo = isComboEntry(entry)
+  if (combo) {
+    const vision = c10ComboVisionFor(entry, snapshot)
+    if (vision === null) return false
+    if (!vision) throw c10Fault('cloud_vision_selection_required', 'model')
+  } else {
+    if (!c10Target(entry)) return false
+    if (c10VisionFor(entry, snapshot.settings?.aggregate) !== true) throw c10Fault('unsupported_vision', 'model')
+  }
+  if (images.length !== 1) throw c10Fault('unsupported_vision', 'messages')
+  const { role, part } = images[0]
+  // Native tool-result images are projected into a follow-up user message for Chat.
+  if (role !== 'user' && (role !== 'tool' || part.type !== 'image')) throw c10Fault('unsupported_vision', 'messages')
+  const detail = part.type === 'image' ? part.detail : part.image_url?.detail
+  if (detail !== undefined && !['auto', 'low', 'high'].includes(detail)) throw c10Fault('invalid_request', 'detail')
+  // Native host references get their URL from the message projector. The
+  // finished payload is checked again before dispatch, including dropped images.
+  const attachmentId = part.attachment?.attachmentId
+  if (resolveHostImages && part.type === 'image' && part.forwardImage !== true
+    && typeof attachmentId === 'string' && attachmentId.trim() !== '') {
+    const mediaType = part.attachment.mediaType
+    if (mediaType !== undefined && mediaType !== 'image/png' && mediaType !== 'image/jpeg') {
+      throw c10Fault('unsupported_vision', 'image_url')
+    }
+    return true
+  }
+  const value = part.type === 'image' ? part.attachment?.url : part.image_url?.url ?? part.image_url
+  if (!c10ImageAllowed(value, !combo && entry.id === C10_CLOUD_VISION)) throw c10Fault('unsupported_vision', 'image_url')
+  return true
+}
+
 export const ROUTE_MAIN = 'our-free-model'
 export const ROUTE_REGION = 'our-free-model-region'
+
+// Only the currently maintained account providers may cross this bridge. In
+// particular, a third-party registration must not revive removed channels.
+export const ACCOUNT_CHANNEL_PROVIDERS = Object.freeze([
+  'lobsterai', 'qoder', 'qodercn', 'trae', 'cline', 'loomy', 'raccoon', 'minimax', 'zcode', 'gemini',
+])
+const RENEWABLE_ACCOUNT_PROVIDERS = new Set(['lobsterai', 'qoder', 'qodercn', 'trae', 'minimax', 'gemini'])
+
+export function accountChannelAuthState(accounts = []) {
+  const publicAccounts = accounts.filter(account => typeof account?.id === 'string' && typeof account.provider === 'string').map(account => ({
+    id: account.id, provider: account.provider, enabled: account.enabled !== false,
+    needsReauth: RENEWABLE_ACCOUNT_PROVIDERS.has(account.provider) && account.refreshable === false,
+  }))
+  const needsReauth = new Set()
+  for (const provider of RENEWABLE_ACCOUNT_PROVIDERS) {
+    const enabled = publicAccounts.filter(account => account.provider === provider && account.enabled)
+    if (enabled.length > 0 && enabled.every(account => account.needsReauth)) needsReauth.add(provider)
+  }
+  return { accounts: publicAccounts, needsReauth }
+}
+const isAccountChannelEntry = entry => entry?.accountChannel === true
+  && ACCOUNT_CHANNEL_PROVIDERS.includes(entry.accountProvider)
+
+// GenerateOptions has no forced-tool-selection contract. Disabling future
+// calls is representable by withholding declarations; a forced choice is not.
+// Reject it before dispatch rather than silently letting the model use AUTO.
+function nativeAccountRequest(request) {
+  const { toolChoice, ...native } = request
+  if (toolChoice !== undefined && toolChoice !== 'auto' && toolChoice !== 'none') {
+    throw new UpstreamError('Account channels do not support required or named tool_choice', CODE.client, { status: 400 })
+  }
+  if (toolChoice === 'none') delete native.tools
+  return native
+}
+
+/**
+ * The effort ids one channel row declares, in picker order.
+ *
+ * Two producers, two shapes. The DSH host bridge reports a flat
+ * `efforts`/`x_ofm_efforts` id array, while a standalone channel worker hands
+ * back the OpenAI-shaped `reasoning: { efforts: [{ id, name, canonical }] }`
+ * that `toOpenAiModels` builds. Reading only the flat pair dropped every channel
+ * model's menu, so the model test fell back to the free lane's `balanced` and
+ * the gateway rejected the whole request.
+ */
+function declaredChannelEfforts(row) {
+  const flat = row.efforts ?? row.x_ofm_efforts
+  if (Array.isArray(flat)) return flat.filter(id => typeof id === 'string' && id !== '')
+  const list = row.reasoning !== null && typeof row.reasoning === 'object' ? row.reasoning.efforts : undefined
+  if (!Array.isArray(list)) return []
+  return list.map(level => typeof level === 'string' ? level : level?.id).filter(id => typeof id === 'string' && id !== '')
+}
+
+/** Project public model metadata only; never copy credentials from a runtime. */
+export function accountChannelCatalog(runtime) {
+  if (typeof runtime?.catalog !== 'function' || typeof runtime?.complete !== 'function') return []
+  const capacity = (value, fallback) => Number.isSafeInteger(value) && value > 0 ? value : fallback
+  return runtime.catalog().flatMap(row => {
+    if (typeof row?.id !== 'string') return []
+    const slash = row.id.indexOf('/')
+    const provider = row.id.slice(0, slash)
+    const model = row.id.slice(slash + 1)
+    if (slash < 1 || !model || !ACCOUNT_CHANNEL_PROVIDERS.includes(provider)) return []
+    const efforts = declaredChannelEfforts(row)
+    const effortDefault = row.effortDefault ?? row.x_ofm_effort_default ?? row.reasoning?.default
+    return [{
+      id: `account:${row.id}`, name: typeof row.name === 'string' && row.name !== '' ? row.name : row.id,
+      channel: provider, accountChannel: true, accountProvider: provider, accountModel: model, accountModelId: row.id,
+      needsReauth: row.needsReauth === true,
+      contextWindow: capacity(row.contextWindow ?? row.context_window, 131072),
+      maxOutput: capacity(row.maxOutput ?? row.max_tokens, 8192),
+      vision: row.vision === true || row.inputModalities?.includes('image') === true || row.input?.includes('image') === true,
+      reasoning: row.reasoning === true || (row.reasoning !== null && typeof row.reasoning === 'object') || efforts.length > 0,
+      ...efforts.length > 0 ? { efforts } : {},
+      ...efforts.includes(effortDefault) ? { effortDefault } : {},
+    }]
+  })
+}
+
+/** Host seam: call existing provider registrations directly, never our own route. */
+export function createAccountChannelBridge(llm, onCatalogChanged = () => {}, accounts = () => []) {
+  let rows = []
+  let auth = accountChannelAuthState()
+  let refreshing
+  let stopped = false
+  return {
+    catalog: () => rows,
+    state: () => ({
+      accounts: auth.accounts,
+      providers: Object.fromEntries(ACCOUNT_CHANNEL_PROVIDERS.map(provider => [provider, { needsReauth: auth.needsReauth.has(provider) }])),
+    }),
+    async refresh() {
+      if (stopped || typeof llm?.listModels !== 'function') return rows
+      if (refreshing) return refreshing
+      refreshing = (async () => {
+        const groups = await Promise.all(ACCOUNT_CHANNEL_PROVIDERS.map(async provider => {
+          try {
+            const listed = await llm.listModels(provider)
+            return await Promise.all(listed.map(async model => {
+              let info
+              try { info = await llm.resolveModelInfo?.(provider, model.id) } catch {}
+              return {
+                id: `${provider}/${model.id}`, name: model.name ?? model.id,
+                inputModalities: info?.inputModalities ?? model.inputModalities,
+                contextWindow: info?.context?.contextWindow,
+                maxOutput: info?.defaultMaxTokens,
+                efforts: info?.reasoning?.efforts?.map(level => typeof level === 'string' ? level : level.id),
+                effortDefault: info?.reasoning?.defaultEffort,
+              }
+            }))
+          } catch { return [] } // A removed/unmounted provider contributes no rows.
+        }))
+        const nextAuth = accountChannelAuthState(await accounts())
+        const next = groups.flat().map(row => ({ ...row, needsReauth: nextAuth.needsReauth.has(row.id.split('/')[0]) }))
+        if (!stopped) auth = nextAuth
+        if (!stopped && JSON.stringify(next) !== JSON.stringify(rows)) {
+          rows = next
+          onCatalogChanged()
+        }
+        return rows
+      })().finally(() => { refreshing = undefined })
+      return refreshing
+    },
+    async complete(request, onChunk) {
+      if (stopped || !rows.some(row => row.id === request.model)) {
+        throw Object.assign(new Error('Account channel model is unavailable or disabled'), { code: CODE.client, status: 404 })
+      }
+      const slash = request.model.indexOf('/')
+      const provider = request.model.slice(0, slash)
+      const model = request.model.slice(slash + 1)
+      for await (const chunk of llm.stream(nativeAccountRequest({ ...request, provider, model }))) onChunk(chunk)
+    },
+    dispose() { stopped = true; rows = [] },
+  }
+}
 
 /** Group headings — the only strings the picker shows as a section title. */
 export const ROUTE_LABELS = {
@@ -151,12 +391,27 @@ export class FreeModelAdapter {
     return FALLBACK_IMAGE_PRICING
   }
 
+  /**
+   * Preserve normalized images. The 0.2.2 attachment seam reads `maxBytes`;
+   * 0.3 reads `maxImageBytes` and `imageTargetBytes`. Supply both vocabularies
+   * without binding the structural adapter to a kernel version or base class.
+   */
+  imageRequestTarget(_provider, _model, image) {
+    return {
+      width: image.width,
+      height: image.height,
+      maxBytes: image.bytes,
+      maxImageBytes: image.bytes,
+      imageTargetBytes: image.bytes,
+    }
+  }
+
   /** Models this route advertises right now. */
   async listModels(provider) {
     const state = this.deps.state()
     const ids = new Set(state.membership[provider] ?? [])
     return state.catalog
-      .filter(entry => ids.has(entry.id))
+      .filter(entry => ids.has(entry.id) && entry.kind !== 'embedding' && !isAccountChannelEntry(entry))
       .map(entry => ({
         provider,
         id: entry.id,
@@ -199,6 +454,9 @@ export class FreeModelAdapter {
   async prepareCall(provider, model) {
     const snapshot = this.deps.state()
     const entry = snapshot.catalog.find(candidate => candidate.id === baseModelId(model)) ?? null
+    if (entry?.kind === 'embedding') {
+      throw Object.assign(new Error('This model serves embeddings, not chat completions'), { code: CODE.client, status: 400 })
+    }
     return {
       model: await this.resolveModel(provider, model),
       stream: options => this.stream(options, entry, snapshot),
@@ -279,33 +537,62 @@ export class FreeModelAdapter {
       yield { type: 'finish', reason: { kind: 'error', failure: { message: 'our free model is switched off in its settings page', code: 'CONFIG_DISABLED' } } }
       return
     }
-    const candidates = comboChain(entry, snapshot.catalog, snapshot.routing ?? {})
+    const needsVision = hasRequestImage(options.messages)
+    const guardedVision = needsVision && assertC10Vision(entry, snapshot, options.messages, {
+      resolveHostImages: typeof this.deps.resolveImage === 'function',
+    })
+    const chain = comboChain(entry, snapshot.catalog, snapshot.routing ?? {})
+    if (guardedVision && chain.some(candidate => !isC10LocalVision(candidate, settings.aggregate))) {
+      throw c10Fault('cloud_vision_selection_required', 'model')
+    }
+    const candidates = chain.filter(candidate => !needsVision || candidate.vision !== false)
     if (candidates.length === 0) {
       rejectedTurn(0)
-      yield { type: 'finish', reason: { kind: 'error', failure: { message: `the chain "${entry.name}" has no model available on this egress`, code: CODE.server } } }
+      yield { type: 'finish', reason: { kind: 'error', failure: {
+        message: needsVision ? `the chain "${entry.name}" has no image-capable candidate available on this egress`
+          : `the chain "${entry.name}" has no model available on this egress`,
+        code: needsVision ? CODE.client : CODE.server,
+      } } }
       return
     }
     const tried = []
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index]
-      const iterator = this.runSingle(options, candidate, snapshot, {
+      const candidateController = new AbortController()
+      const candidateOptions = { ...options, signal: options.signal
+        ? AbortSignal.any([options.signal, candidateController.signal]) : candidateController.signal }
+      const iterator = this.runSingle(candidateOptions, candidate, snapshot, {
         wire: wireOf(candidate),
         turnModel: entry.id,
         recordTurn: false,
         allowAdvance: true,
       })
       let committed = false
+      let completed = false
+      let ending
       let result
       const held = []
-      while (true) {
-        const row = committed ? await iterator.next() : await nextOrSilence(iterator, CHAIN_SILENCE_MS)
-        if (row.done === true) { result = row.value; break }
-        if (committed) { yield row.value; continue }
-        held.push(row.value)
-        if (commitsAnswer(row.value)) {
-          committed = true
-          for (const chunk of held) yield chunk
-          held.length = 0
+      try {
+        while (true) {
+          const row = committed ? await iterator.next() : await nextOrSilence(iterator, CHAIN_SILENCE_MS)
+          if (row.done === true) { completed = true; result = row.value; break }
+          if (row.value?.type === 'finish') ending = row.value
+          if (committed) { yield row.value; continue }
+          held.push(row.value)
+          if (commitsAnswer(row.value)) {
+            committed = true
+            for (const chunk of held) yield chunk
+            held.length = 0
+          }
+        }
+      } finally {
+        candidateController.abort()
+        if (!completed) {
+          try { await iterator.return?.() }
+          finally {
+            this.deps.recordTurn?.({ at: started, model: entry.id, ok: ending?.reason?.kind === 'stop',
+              recovered: false, attempts: index + 1, origin: 'harness' })
+          }
         }
       }
       if (committed) {
@@ -316,8 +603,8 @@ export class FreeModelAdapter {
         // Not a candidate fault — an abort, or a failure that arrived after the
         // single-model recovery budget was spent. Hand the caller the real
         // ending instead of pretending another model could have saved it.
-        for (const chunk of held) yield chunk
         rejectedTurn(index + 1)
+        for (const chunk of held) yield chunk
         return
       }
       const reason = result.verdict === null || result.verdict === undefined ? 'failed' : describeVerdict(result.verdict)
@@ -371,10 +658,17 @@ export class FreeModelAdapter {
     if (isSubscriptionEntry(entry)) return yield * this.runSubscription({
       ...options, maxTokens: Math.min(options.maxTokens ?? settings.defaultMaxTokens ?? entry.maxOutput, entry.maxOutput),
     }, entry, plan)
+    if (isAccountChannelEntry(entry)) return yield * this.runAccountChannel({
+      ...options, maxTokens: Math.min(options.maxTokens ?? settings.defaultMaxTokens ?? entry.maxOutput, entry.maxOutput),
+    }, entry, plan)
 
+    const guardedVision = assertC10Vision(entry, snapshot, options.messages, {
+      resolveHostImages: typeof this.deps.resolveImage === 'function',
+    })
     const sealed = isEacEntry(entry)
     const kilo = isKiloEntry(entry)
     const aggregate = isAggregateEntry(entry)
+    const hubLocal = aggregate && entry.providerId === 'ofm_local'
     const extension = isExtensionEntry(entry)
     // The keyless anonymous lane — the only one the quota breaker and the
     // passive availability learner describe. Every other lane carries its own
@@ -385,13 +679,48 @@ export class FreeModelAdapter {
       // wall no model/session/UA choice moves (issue #767 measured exactly
       // that), so the lane refuses locally instead of feeding the wall another
       // request. `重试` here means changing the exit or waiting for `retryAt`.
+      //
+      // This refusal reports itself the way every other pre-request refusal in
+      // this function does — a `finish` chunk carrying a classified failure —
+      // and deliberately does NOT throw. A throw here escapes the `try` below
+      // (it starts at the request, hundreds of lines down), so the host received
+      // a bare exception with no `failure.code` and rendered it as UNKNOWN:
+      // measured 2026-11-22, the one error the user could act on was the one
+      // error the page could not classify.
+      //
+      // It must also not re-enter `onFreeLaneOutcome`: that records the verdict
+      // that opened this window, so feeding the local refusal back into it would
+      // push `retryAt` forward on every attempt and the window would never close
+      // while the user kept trying.
       const gate = this.deps.freeLaneGate?.()
       if (gate?.ok === false) {
-        const when = Number.isFinite(gate.retryAt) ? new Date(gate.retryAt).toISOString() : 'until the exit changes'
-        throw new UpstreamError(
-          `the OpenCode free quota window is open on this egress${gate.message ? `: ${gate.message}` : ''} — retry after ${when}, or switch the lane's exit proxy; Kilo and extension channels are unaffected`,
-          CODE.quota,
-          { ...(Number.isFinite(gate.retryAt) ? { providerRetryAfterMs: Math.max(1000, gate.retryAt - Date.now()) } : {}), laneQuota: true, laneState: gate.state })
+        const since = Number.isFinite(gate.since) ? new Date(gate.since).toISOString() : ''
+        const until = Number.isFinite(gate.retryAt) ? new Date(gate.retryAt).toISOString() : ''
+        const lifted = gate.state === 'locked'
+          ? 'changing the lane exit lifts it'
+          : `it lifts at ${until}`
+        recordRejectedTurn()
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              message: `our free model is holding this lane shut locally: a ${gate.state === 'locked' ? 'client-gate refusal' : 'quota 429'}${since ? ` recorded at ${since}` : ''} opened a cooldown on this exit${gate.message ? ` (${gate.message})` : ''} — ${lifted}; use "解除车道锁定" on the settings page to retry now, or switch the lane's exit proxy. Kilo and extension channels are unaffected`,
+              code: CODE.quota,
+              ...(Number.isFinite(gate.retryAt) ? { providerRetryAfterMs: Math.max(1000, gate.retryAt - Date.now()) } : {}),
+              laneQuota: true,
+              laneState: gate.state,
+            },
+          },
+        }
+        // A combo may still have a candidate this gate does not cover (a Kilo or
+        // EAC row carries its own lane), so the refusal stays advanceable. For a
+        // single model `allowAdvance` is absent and nothing moves.
+        return {
+          ok: false,
+          advance: plan.allowAdvance === true && options.signal?.aborted !== true,
+          verdict: null,
+        }
       }
     }
     // The absorbed channels speak the Chat wire regardless of what their ids
@@ -408,7 +737,7 @@ export class FreeModelAdapter {
     const sessionSeed = typeof options.purpose === 'string' && options.purpose.trim() !== ''
       ? `${options.purpose.trim()}:${options.sessionId ?? 'global'}`
       : options.sessionId
-    const session = sessionForConversation(sessionSeed)
+    const session = (this.deps.sessionForConversation ?? sessionForConversation)(sessionSeed)
     // A turn without a conversation id lands on the reserved "global" session,
     // shared by every such turn on this machine. Minting a fresh session per
     // id-less turn is not an option: the free lane accounts quota per session,
@@ -424,7 +753,10 @@ export class FreeModelAdapter {
     let attemptBudget = budget
     let nextIndex = 0
     let totalUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
+    let sawUsage = false, localUsage, usageAttempts = 0
     let rejectedInputUsage = false
+    const usageChunk = () => ({ type: 'usage', usage: totalUsage,
+      ...(hubLocal && localUsage && usageAttempts === 1 ? { openAiUsage: localUsage } : {}) })
     const trustedOutcome = outcome => {
       // Only this Kilo router has a confirmed inflated multimodal stamp.
       // Other lanes may advertise a conservative/fallback window, so exceeding
@@ -439,6 +771,7 @@ export class FreeModelAdapter {
     }
     const collectUsage = outcome => {
       const trusted = trustedOutcome(outcome)
+      if (trusted?.sawUsage === true) { sawUsage = true; usageAttempts++ }
       totalUsage = addUsage(totalUsage, trusted?.usage, trusted?.sawUsage)
       // Once one attempt's input is unknown, no sum of the other attempts can
       // restore an exact prompt/total. Keep decode counts but let the host use
@@ -475,8 +808,13 @@ export class FreeModelAdapter {
     // 一次逻辑回合的丢弃内容告警只由首个 payload 收集。检查点估算和续写段都要另建
     // 一份 payload，共用同一个数组会让 `image-dropped` 按 build 次数重复累积，还会
     // 让已经交出去的首段样本跟着后面的 build 一起变长。
-    const payloadFor = (input, ceiling, sink, savingsSink) => {
+    // Async on purpose: Headroom, the one saver that talks to a compression
+    // proxy, can only be awaited from here — which is also what lets it tell
+    // a real dispatch from a size estimate (`dispatch` below) and skip the
+    // network for the latter.
+    const payloadFor = async (input, ceiling, recovering, sink, savingsSink) => {
       const payload = buildPayload(wire, entry.id, input, options, ceiling, resolveImage, sink)
+      if (hubLocal && options.streamOptions !== undefined) payload.stream_options = options.streamOptions
       if (declared.length > 0) payload.tools = declared
       if (typeof options.temperature === 'number' && Number.isFinite(options.temperature)) payload.temperature = options.temperature
       if (wire !== 'responses' && Array.isArray(options.stop) && options.stop.length > 0) payload.stop = options.stop
@@ -499,7 +837,11 @@ export class FreeModelAdapter {
       // they report and the fingerprint's rename map both describe the body that
       // actually ships. Applied on estimation builds too — the checkpoint size
       // gate has to measure the payload it is gating, not a fatter draft of it.
-      const savings = applyTokenSavers(payload, wire, saverConfig(settings))
+      const savings = await applyTokenSavers(payload, wire, saverConfig(settings), {
+        dispatch: savingsSink !== undefined,
+        signal: options.signal,
+        model: entry.id,
+      })
       if (savingsSink !== undefined) savingsSink.report = savings
       return payload
     }
@@ -507,20 +849,23 @@ export class FreeModelAdapter {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (options.signal?.aborted === true) {
         finishTurn(false, false, attempt)
-        if (attempt > 0) yield { type: 'usage', usage: totalUsage }
+        if (attempt > 0 && (!hubLocal || sawUsage)) yield usageChunk()
         yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'request aborted', code: CODE.aborted } } }
         return { advance: false, verdict: null, ok: false }
       }
       const attemptStarted = Date.now()
       const recovering = attempt === 1
       const savingsSink = {}
-      let payload = payloadFor(attemptMessages, attemptBudget, recovering ? [] : warnings, savingsSink)
+      let payload = await payloadFor(attemptMessages, attemptBudget, recovering, recovering ? [] : warnings, savingsSink)
       attemptSavings = savingsSink.report ?? null
       // Enhancement extensions see the harness body after every lane's own
       // shaping but before the free lane's fingerprint — they rewrite the
       // caller's request, not the camouflage. Fail-open inside the runtime.
       if (this.deps.extensionRuntime?.applyRequestHooks !== undefined) {
         payload = await this.deps.extensionRuntime.applyRequestHooks(payload, { model: entry.id, wire, sessionId: session })
+      }
+      if (guardedVision && !assertC10Vision(entry, snapshot, payload.messages)) {
+        throw c10Fault('unsupported_vision', 'messages')
       }
       // The absorbed channels have no tool-name gate; their models see the
       // caller's tools exactly as declared, so the fingerprint pass is free-lane
@@ -551,8 +896,14 @@ export class FreeModelAdapter {
               modelId: entry.modelId,
               body: payload,
               session,
+              access: this.deps.nvidiaAccess,
               signal: controller.signal,
-              onData: value => channel.push(value),
+              onData: value => {
+                if (hubLocal) {
+                  try { const frame = JSON.parse(value); if (frame.usage) localUsage = frame.usage } catch { /* Decoder owns malformed frames. */ }
+                }
+                channel.push(value)
+              },
             })
             : extension
               ? this.deps.extensionRuntime.prepareChat(entry, payload, session)
@@ -661,10 +1012,11 @@ export class FreeModelAdapter {
         outcome = collectUsage(outcome)
         usageAdded = true
         if (options.signal?.aborted === true) {
-          record(false, outcome, { aborted: true })
+          const failure = { message: 'request aborted', code: CODE.aborted }
+          record(false, outcome, { aborted: true, failure })
           finishTurn(false, false, attempt + 1)
-          yield { type: 'usage', usage: totalUsage }
-          yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'request aborted', code: CODE.aborted } } }
+          if (!hubLocal || sawUsage) yield usageChunk()
+          yield { type: 'finish', reason: { kind: 'aborted', failure } }
           return { advance: false, verdict: null, ok: false }
         }
         const reason = outcome.brokenToolCall === true ? { kind: 'max-tokens' } : finishReason(outcome.finish)
@@ -689,8 +1041,9 @@ export class FreeModelAdapter {
             ? continuationMessages(messages, outcome.answerText)
             : recoveryMessages(messages, outcome.reasoningText)
           if (continuationBudget >= MIN_BUDGET
-            && checkpointFits(payloadFor(nextMessages, continuationBudget, []), entry, maxTokensCut ? outcome.answerText : outcome.reasoningText, continuationBudget)) {
-            record(false, outcome, { truncated: true, recoveryScheduled: true })
+            && checkpointFits(await payloadFor(nextMessages, continuationBudget, true, []), entry, maxTokensCut ? outcome.answerText : outcome.reasoningText, continuationBudget)) {
+            const code = maxTokensCut ? 'OUTPUT_LIMIT' : silentStop ? CODE.empty : 'STREAM_CUT'
+            record(false, outcome, { truncated: true, recoveryScheduled: true, failure: { code } })
             this.deps.warn?.(maxTokensCut
               ? 'our-free-model: the answer hit the output token ceiling; continuing once from where it stopped'
               : silentStop
@@ -715,23 +1068,24 @@ export class FreeModelAdapter {
             : delivered || outcome.sawToolCall === true
               ? `our free model closed the stream after ${seconds}s, before its finish token; automatic recovery was not safe`
               : 'our free model closed the stream before its finish token, without answering; retrying'
-          record(false, outcome, { truncated: true })
+          record(false, outcome, { truncated: true, failure: { message, code } })
           finishTurn(false, false, attempt + 1)
-          yield { type: 'usage', usage: totalUsage }
+          if (!hubLocal || sawUsage) yield usageChunk()
           yield { type: 'finish', reason: { kind: 'error', failure: { message, code } } }
           return { ok: false, ...advanceVerdict(code, message, undefined) }
         }
         if (outcome.sawText !== true && outcome.sawToolCall !== true && outcome.sawReasoning !== true && reason.kind === 'stop') {
-          record(false, outcome)
+          const failure = { message: 'our free model returned an empty response', code: CODE.empty }
+          record(false, outcome, { failure })
           finishTurn(false, false, attempt + 1)
-          yield { type: 'usage', usage: totalUsage }
-          yield { type: 'finish', reason: { kind: 'error', failure: { message: 'our free model returned an empty response', code: CODE.empty } } }
+          if (!hubLocal || sawUsage) yield usageChunk()
+          yield { type: 'finish', reason: { kind: 'error', failure } }
           return { ok: false, ...advanceVerdict(CODE.empty, 'empty response') }
         }
         record(true, outcome, recovering ? { recovered: reason.kind === 'stop' } : {})
         if (freeLane) this.deps.onFreeLaneOutcome?.({ entry, ok: true })
         finishTurn(true, recovering && reason.kind === 'stop', attempt + 1)
-        yield { type: 'usage', usage: totalUsage }
+        if (!hubLocal || sawUsage) yield usageChunk()
         // Keep the provider token when the harness fallback maps an abnormal
         // ending to stop. Strict consumers (manual tests) must not certify it.
         yield { type: 'finish', reason, ...(reason.kind === 'stop' && !normalEnding ? { upstreamFinish: outcome.finish } : {}) }
@@ -746,7 +1100,8 @@ export class FreeModelAdapter {
           this.deps.onFreeLaneOutcome?.({ entry, ok: false, error })
         }
         const aborted = options.signal?.aborted === true
-        let failure = toFailure(error)
+        const upstream = toFailure(error)
+        let failure = upstream
         if (sealed && failure.code === CODE.server) failure = { ...failure, code: 'EAC_UPSTREAM_FAILED' }
         if ((delivered || partialOutcome?.sawToolCall === true) && this.providerRetryPolicy().retryableCodes.includes(failure.code)) {
           failure = { ...failure, code: 'STREAM_CUT' }
@@ -758,10 +1113,13 @@ export class FreeModelAdapter {
               : `our free model continuation failed: ${failure.message}` }
         }
         if (!usageAdded) partialOutcome = collectUsage(partialOutcome)
-        record(false, partialOutcome, { ...(recovering || expired) ? { truncated: true } : {}, ...aborted ? { aborted: true } : {} })
+        record(false, partialOutcome, {
+          ...(recovering || expired) ? { truncated: true } : {}, ...aborted ? { aborted: true } : {}, failure,
+          ...failure.code !== upstream.code ? { upstreamCode: upstream.code } : {},
+        })
         finishTurn(false, false, attempt + 1)
         for (const chunk of blocks.close()) yield chunk
-        if (recovering || partialOutcome?.sawUsage === true) yield { type: 'usage', usage: totalUsage }
+        if ((recovering || partialOutcome?.sawUsage === true) && (!hubLocal || sawUsage)) yield usageChunk()
         yield { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure } }
         return {
           ok: false,
@@ -774,9 +1132,90 @@ export class FreeModelAdapter {
         options.signal?.removeEventListener('abort', onAbort)
         controller.abort()
         await request
-        if (!recorded) record(false, trustedOutcome(partialOutcome), { aborted: true })
+        if (!recorded) record(false, trustedOutcome(partialOutcome), { aborted: true, failure: { code: CODE.aborted } })
         if (!continuationScheduled && !turnRecorded) finishTurn(false, false, attempt + 1)
       }
+    }
+  }
+
+  /** Dispatch once to the native channel; its own account rotation stays intact. */
+  async * runAccountChannel(options, entry, plan) {
+    const started = Date.now()
+    let first
+    let answered = false
+    let usage
+    let ending
+    let ok = false
+    let dispatched = false
+    let stream
+    let failure
+    let upstreamCode
+    const blocks = createBlockTracker()
+    try {
+      const runtime = this.deps.accountChannelRuntime
+      if (typeof runtime?.complete !== 'function') throw new UpstreamError('Account channel runtime is unavailable', CODE.server)
+      const request = nativeAccountRequest({
+        ...options, model: entry.accountModelId, provider: entry.accountProvider,
+        messages: repairToolPairing(options.messages ?? []),
+        maxTokens: Math.min(options.maxTokens ?? entry.maxOutput, entry.maxOutput),
+        // This adapter owns OFM's one physical sample and logical turn. The
+        // native provider's separate token ledger continues to record normally.
+        recordUsage: false, recordTurn: false,
+      })
+      dispatched = true
+      stream = subscriptionChunks(runtime, request)
+      while (true) {
+        const row = await stream.next()
+        if (row.done) {
+          if (row.value?.error) throw Object.assign(new Error(row.value.error), row.value.failure)
+          break
+        }
+        const chunk = row.value
+        if (chunk.type === 'finish') { ending = chunk; continue }
+        if (chunk.type === 'usage') usage = chunk.usage
+        if (commitsAnswer(chunk)) { answered = true; first ??= Date.now() }
+        blocks.accept(chunk)
+        yield chunk
+      }
+      if (!ending) throw new UpstreamError('Account channel ended without a finish event', CODE.transport)
+      if (ending.reason?.kind === 'error' || ending.reason?.kind === 'aborted') {
+        throw Object.assign(new Error(ending.reason.failure?.message ?? 'Account channel failed'), ending.reason.failure, {
+          code: ending.reason.kind === 'aborted' ? CODE.aborted : ending.reason.failure?.code,
+        })
+      }
+      ok = true
+      yield ending
+      return { ok: true, advance: false, verdict: null, recovered: false }
+    } catch (error) {
+      const aborted = options.signal?.aborted === true || error?.code === CODE.aborted
+      failure = toFailure({ ...error, message: error?.message, code: aborted ? CODE.aborted : error?.code, status: error?.status ?? error?.statusCode })
+      // A host retry must not replay already delivered tool/text output.
+      if (answered && this.providerRetryPolicy().retryableCodes.includes(failure.code)) {
+        upstreamCode = failure.code
+        failure = { ...failure, code: 'STREAM_CUT' }
+      }
+      const verdict = aborted ? null : classifyFailure(failure)
+      for (const chunk of blocks.close()) yield chunk
+      yield { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure } }
+      return { ok: false, advance: plan.allowAdvance === true && !aborted && !answered && shouldAdvance(verdict), verdict }
+    } finally {
+      await stream?.return()
+      if (!ok && failure === undefined) failure = { code: CODE.aborted }
+      if (dispatched) this.deps.recordUsage?.({
+        at: started, model: entry.id, ok,
+        input: usage?.inputTokens ?? 0, output: usage?.outputTokens ?? 0,
+        reasoning: usage?.reasoningTokens ?? 0, cacheRead: usage?.cacheReadTokens ?? 0,
+        origin: 'harness', elapsedMs: Date.now() - started,
+        ttftMs: first === undefined ? undefined : first - started,
+        decodeMs: first === undefined ? 0 : Date.now() - first,
+        decodeTokens: ok ? windowTokens(usage, false) : 0,
+        noUsage: usage === undefined, aborted: failure?.code === CODE.aborted || options.signal?.aborted === true,
+        ...failure === undefined ? {} : { failure },
+        ...upstreamCode === undefined ? {} : { upstreamCode },
+      })
+      if (plan.recordTurn !== false) this.deps.recordTurn?.({
+        at: started, model: plan.turnModel ?? entry.id, ok, recovered: false, attempts: 1, origin: 'harness',
+      })
     }
   }
 
@@ -792,7 +1231,7 @@ export class FreeModelAdapter {
         ...options, model: entry.id,
         resolveImage: this.deps.resolveImage,
         toolChoice: subscriptionToolChoice(options.toolChoice, options.tools),
-        maxTokens: Math.min(options.maxTokens ?? entry.maxOutput, entry.maxOutput),
+        maxTokens: Number.isFinite(entry.maxOutput) ? Math.min(options.maxTokens ?? entry.maxOutput, entry.maxOutput) : options.maxTokens,
         messages: repairToolPairing(options.messages ?? []),
         // A combo chain records one logical turn for the whole chain; letting
         // the member record its own would count that turn twice.
@@ -998,7 +1437,8 @@ function savingsFields(report) {
   if (report === null || report === undefined) return {}
   const saved = Number(report.saved) || 0
   const promptInjected = report.prompt?.injected === true
-  if (saved === 0 && promptInjected !== true) return {}
+  const headroomApplied = report.headroom?.applied === true
+  if (saved === 0 && promptInjected !== true && headroomApplied !== true) return {}
   return {
     savings: {
       saved,
@@ -1009,6 +1449,15 @@ function savingsFields(report) {
       bytesAfter: Number(report.bytesAfter) || 0,
       blocks: Array.isArray(report.rtk?.hits) ? report.rtk.hits.length : 0,
       ...promptInjected ? { prompt: report.prompt.families ?? [] } : {},
+      // In the proxy's own unit (tokens), never folded into the byte counters.
+      // `applied` rides along because the accumulator counts calls from it —
+      // without it the savings total grew while the call count stayed at zero,
+      // and "1,200 tokens saved over 0 calls" is a number nobody can audit.
+      ...report.headroom?.applied === true ? { headroom: {
+        applied: true,
+        saved: Number(report.headroom.saved) || 0,
+        ...report.headroom.phantom === true ? { phantom: true } : {},
+      } } : {},
     },
   }
 }
@@ -1047,3 +1496,16 @@ function describe(entry, settings) {
   }
   return parts.join(' · ')
 }
+
+/**
+ * 缺少厂商视觉计价协议时的同步估算，供宿主的 Token 预算和结果落盘使用。
+ * 1024 是兜底估算值，不代表所有厂商的真实消耗或上限。已移出请求的图片只计描述文本。
+ */
+export const FALLBACK_IMAGE_PRICING = Object.freeze({
+  /** @param {readonly { offloaded?: boolean }[]} images */
+  priceImages(images) {
+    return images.map(image => image.offloaded === true
+      ? { visualTokens: 0, text: '[image omitted]' }
+      : { visualTokens: 1024, text: '[image]' })
+  },
+})

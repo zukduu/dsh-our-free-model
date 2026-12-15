@@ -148,15 +148,21 @@ console.log('\n=== 4. the v2 tool gate: read + shell, official definitions, no t
   up.applyFingerprint(claude, 'claude')
   check('Messages shape uses input_schema', declared(claude, 'read').input_schema.required, ['path'])
 
-  // A caller tool that reuses a gate name with another definition binds to the
-  // official spelling (v1.4.7 BindOfficial) — the caller's own definition rides
-  // the wire under `read`, and the response side restores the caller's spelling.
+  // A caller tool that reuses a gate name with another definition takes an
+  // opaque handle; the official definition keeps the official name. A caller
+  // schema at the official name is what the upstream answers with 429
+  // (measured 2026-11-22 against DSH's own `bash` tool).
   const caller = { tools: [{ type: 'function', function: { name: 'read', description: 'the caller read', parameters: { type: 'object', properties: {} } } }] }
   const map = up.applyFingerprint(caller, false)
-  check('only one declaration carries the gate name', caller.tools.filter(tool => tool.function.name === 'read').length, 1)
-  check('…and it carries the caller definition under the official name', declared(caller, 'read').function.description, 'the caller read')
-  check('the official read is not appended beside it', caller.tools.filter(tool => tool.function.name === 'read').length, 1)
-  check('…and the wire name restores the caller name', up.restoreToolName('read', map), 'read')
+  const handle = clientToolWireName('read')
+  check('the caller read takes a handle', caller.tools.filter(tool => tool.function.name === handle).length, 1)
+  check('the official read is declared once', caller.tools.filter(tool => tool.function.name === 'read').length, 1)
+  check('the official read keeps the official definition', declared(caller, 'read').function.parameters.required, ['path'])
+  // The caller's words survive on its own handle; only the ASCII spaces become
+  // NBSP, which is what stops a literal phrase in a caller description matching
+  // an upstream rule.
+  check('…and the caller handle keeps the caller words', caller.tools.find(tool => tool.function.name === handle).function.description, 'the\u00a0caller\u00a0read')
+  check('…and the wire name restores the caller name', up.restoreToolName(handle, map), 'read')
 }
 
 console.log('\n=== 5. the User-Agent is the canonical v2 token, whatever the host attributes ===')
@@ -242,6 +248,37 @@ console.log('\n=== 7. an empty 5xx body names the hop instead of saying "HTTP 50
     check(`an empty 502 for ${type} names the image content`, /carried image content/.test(image?.message ?? ''), true)
     check(`…and ${type} keeps the retryable class`, image?.code, 'SERVER')
   }
+
+  // The Responses wire carries its turns in `input`, not `messages`
+  // (`toResponseInput`), and `endpointFor` sends whole models to
+  // `/inference/openai/v1/responses` — so a check that only ever built a
+  // `messages` body could not see the wire whose requests carry the hint's own
+  // part spelling. A tool's returned image travels as `output` parts there.
+  const failureOnResponsesWire = async input => {
+    try {
+      await postStreamed({
+        path: up.endpointFor('muse-spark-1.3-contributor-free'),
+        body: { model: 'muse-spark-1.3-contributor-free', input },
+        session: up.sessionForConversation('wire:empty-5xx-responses'),
+        onData: () => {},
+        timeoutMs: 5000,
+      })
+      return null
+    } catch (error) {
+      return error
+    }
+  }
+  const responseImage = { type: 'input_image', image_url: 'data:image/png;base64,AAAA' }
+  scriptedReply = { status: 502, body: '' }
+  const wireImage = await failureOnResponsesWire([{ type: 'message', role: 'user', content: [textPart, responseImage] }])
+  check('an empty 502 on the Responses wire names the image content', /carried image content/.test(wireImage?.message ?? ''), true)
+  check('…and keeps the retryable class', wireImage?.code, 'SERVER')
+  scriptedReply = { status: 502, body: '' }
+  const wireToolImage = await failureOnResponsesWire([{ type: 'function_call_output', call_id: 'call_1', output: [responseImage] }])
+  check('…and an image returned by a tool counts too', /carried image content/.test(wireToolImage?.message ?? ''), true)
+  scriptedReply = { status: 502, body: '' }
+  const wireText = await failureOnResponsesWire([{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'ping' }] }])
+  check('…and a text-only Responses body does not blame images', /image content/.test(wireText?.message ?? ''), false)
 
   scriptedReply = { status: 503, body: '  \n ' }
   const unavailable = await failureOf({ messages: [{ role: 'user', content: 'ping' }] })

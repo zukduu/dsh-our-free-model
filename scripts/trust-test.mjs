@@ -87,6 +87,15 @@ check('a mounted connection service decides', () => {
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), { admit: () => ({ rejection: 401 }) }), 401)
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), { admit: () => ({ rejection: 403 }) }), 403)
 })
+check('a bare numeric status from admit is a rejection too', () => {
+  for (const status of [401, 403, 503]) {
+    assert.equal(rejectionFor(req({ host: 'evil.example' }), { admit: () => status }), status)
+    assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), { admit: () => status }), status)
+  }
+  // The envelope and the allow decision keep their meaning.
+  assert.equal(rejectionFor(req({ host: 'evil.example' }), { admit: () => ({ rejection: 403 }) }), 403)
+  assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), { admit: () => ({ peer: {} }) }), undefined)
+})
 check('a throwing connection service never bypasses Host authentication', () => {
   const connection = { admit: () => { throw new Error('bug') } }
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), connection), 503)
@@ -188,6 +197,16 @@ check('the view takes a thunk and consults it from the moment the service appear
   assert.equal(rejectionFor(req({ host: '127.0.0.1:8080' }), view), undefined)
   service = { requestRejection: () => 401 }
   assert.equal(rejectionFor(req({ host: 'evil.example' }), view), 401)
+})
+
+check('the Host-admitted owner can use a required route on DSH 0.2.3', () => {
+  const legacy = connectionAdmissionView(() => ({}))
+  const request = req({ host: 'localhost' })
+  const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal }
+  assert.equal(rejectionFor(request, legacy, undefined, owner), undefined)
+  assert.equal(rejectionFor(request, legacy, undefined, { ...owner, signal: AbortSignal.abort() }), 403)
+  assert.equal(rejectionFor(request, legacy, undefined, { ...owner, principal: { kind: 'guest' } }), 403)
+  assert.equal(rejectionFor(request, legacy), 503)
 })
 
 if (failures === 0) console.log('trust-test: OK')

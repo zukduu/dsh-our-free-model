@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { discardResponseBody } from '../../../src/response-body.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import Schema from '@deepseek-ai/schemastery'
@@ -24,6 +25,7 @@ import { ZCODE_CAPTCHA_FALLBACK } from './zcode-captcha.js'
 import type { CarrierOutcome } from './captcha-carrier.js'
 import type { ZcodeCredential } from './zcode.js'
 import { AccountPool, allAccountsRateLimitedForModel } from './account-pool.js'
+import { nextUtc8DayStartMs } from './model-queue.js'
 import { hasLegacyNamespaceRegistration, settingsOf, suppressAutoSettingsPage } from './settings-compat.js'
 import type { ImageRequestTarget } from './image-budget.js'
 import { buildRaccoonNickname, registerChannelPackRpc } from './channel-pack-rpc.js'
@@ -37,6 +39,7 @@ import { createTokenLedgerStore } from './token-ledger-store.js'
 import { LOBSTERAI } from './lobsterai-product.js'
 import { QODER, QODER_CN } from './qoder-product.js'
 import { TRAE } from './trae-product.js'
+import { readTraeMaxContext } from './trae-max-context.js'
 import { CLINE } from './cline-product.js'
 import { configureDeadModelStore, withDeadModelPruning } from './dead-model-store.js'
 import type { LobsteraiCredential } from './lobsterai.js'
@@ -305,7 +308,7 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
   }, 'token-ledger-persistence')
 
   /**
-   * 在「候选为空、即将退到单凭据 ref」这一刻，先证明失败原因是不是**限流**。
+   * 在没有可选池账号时，判断该模型是否被所有启用账号的冷却标记挡住。
    *
    * ## 它修的是什么（真实缺陷，2026-10-03）
    *
@@ -319,6 +322,7 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
   const throwIfAllAccountsRateLimited = (
     product: { id: string; displayName: string },
     modelId?: string,
+    shortRateLimitMs?: number,
   ): void => {
     const limited = allAccountsRateLimitedForModel(
       // 只统计**启用**账号：停用账号本就不参与自动选号，把它们算进来会
@@ -327,6 +331,22 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
       modelId ?? '',
     )
     if (limited === undefined) return
+    const now = Date.now()
+    if (shortRateLimitMs !== undefined) {
+      const waitMs = Math.max(1, limited.resetAtMs - now)
+      // 池只存解禁时间，短时分类用剩余时长近似判断。仅 RACCOON 的 402
+      // 约定写 UTC+8 次日零点；TRAE 的 Retry-After 可以指向任意时刻。
+      const quotaMarker = product.id === RACCOON.id
+        && Math.abs(limited.resetAtMs - nextUtc8DayStartMs(now)) < 1_000
+      if (waitMs <= shortRateLimitMs && !quotaMarker) {
+        throw new LlmError(
+          `${product.displayName}：模型 ${modelId} 的可用账号均在短时限流中，`
+          + `${Math.ceil(waitMs / 1_000)} 秒后可重试（无需重新登录）。`,
+          'RATE_LIMIT',
+          { status: 429, providerRetryAfterMs: waitMs },
+        )
+      }
+    }
     throw new LlmError(
       `${product.displayName}：模型 ${modelId} 的可用账号均在限流中，`
       + `最近一个将于 ${new Date(limited.resetAtMs).toLocaleString('zh-CN')} 解禁。`
@@ -338,7 +358,7 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
   // ===== LobsterAI (有道龙虾) 服务 =====
 
   // 而是本地回调 + authCode 换 token（见 src/lobsterai-oauth.ts）。
-  // 服务名由 LobsteraiAuth 依 product.id 派生，注册为 ctx.lobsteraiAuth。
+  // 服务名由 LobsteraiAuth 依 product.id 派生，注册为 ctx['our-free-model:lobsteraiAuth']。
   // 与其他 provider 一样不注册斜杠命令：入口在 Channel Pack 的 LobsterAI 面板。
   const lobsterai = new LobsteraiAuth(ctx)
   const lobsteraiAdapter = registerLobsteraiLlm(ctx, {
@@ -412,6 +432,7 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
    */
   const activeQoderAccountId = new Map<string, string | undefined>()
   const qoderAdapter = registerQoderLlm(ctx, {
+    fetchImpl: network.fetch,
     credentialRef: credentialRef(QODER.defaultCredentialRef),
     resolveCredential: async (modelId?: string) => {
       // 只从 Qoder 自己的账号池取账号，回退到自己的单凭据 ref，
@@ -471,6 +492,9 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
     onQueueAccountSwitch: () => {
       ctx.logger?.info?.(`[channel-pack] ${QODER.displayName} 排队时已尝试切换账号`)
     },
+    onQueueWait: state => {
+      ctx.logger?.info?.(`[channel-pack] ${QODER.displayName} 模型排队中，将等待 ${Math.ceil(state.retryAfterMs / 1000)} 秒后重试（第 ${state.attempt} 次）`)
+    },
     onQueueRotationFailure: reason => {
       ctx.logger?.warn?.(`[channel-pack] ${QODER.displayName} 排队换号失败，将继续等待并重试`)
       if (reason !== undefined) ctx.logger?.debug?.(`[channel-pack] ${QODER.id} queue rotation detail: ${String(reason)}`)
@@ -487,6 +511,7 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
   // 不注册斜杠命令：入口在 Channel Pack 的「Qoder (中国版)」面板。
   const qoderCn = new QoderAuth(ctx, { product: QODER_CN })
   const qoderCnAdapter = registerQoderLlm(ctx, {
+    fetchImpl: network.fetch,
     credentialRef: credentialRef(QODER_CN.defaultCredentialRef),
     resolveCredential: async (modelId?: string) => {
       // 只取中国版自己账号池的账号，回退到 QODERCN_ACCESS_TOKEN。
@@ -536,6 +561,9 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
     onQueueAccountSwitch: () => {
       ctx.logger?.info?.(`[channel-pack] ${QODER_CN.displayName} 排队时已尝试切换账号`)
     },
+    onQueueWait: state => {
+      ctx.logger?.info?.(`[channel-pack] ${QODER_CN.displayName} 模型排队中，将等待 ${Math.ceil(state.retryAfterMs / 1000)} 秒后重试（第 ${state.attempt} 次）`)
+    },
     onQueueRotationFailure: reason => {
       ctx.logger?.warn?.(`[channel-pack] ${QODER_CN.displayName} 排队换号失败，将继续等待并重试`)
       if (reason !== undefined) ctx.logger?.debug?.(`[channel-pack] ${QODER_CN.id} queue rotation detail: ${String(reason)}`)
@@ -550,6 +578,8 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
   // 不注册斜杠命令：入口在 Channel Pack 的 TRAE 面板。
   const trae = new TraeAuth(ctx)
   const traeAdapter = registerTraeLlm(ctx, {
+    fetchImpl: network.fetch,
+    ...ctx.logger === undefined ? {} : { logger: ctx.logger },
     credentialRef: credentialRef(TRAE.defaultCredentialRef),
     resolveCredential: async (modelId?: string) => {
       // ⚠️ `modelId` 必须透传：限流是**按模型**记的（`modelRateLimits[model]`），
@@ -570,6 +600,7 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
         return undefined
       }
     },
+    throwIfAllAccountsRateLimited: modelId => throwIfAllAccountsRateLimited(TRAE, modelId, 15 * 60_000),
     refresh: async (accountId?: string) => {
       const available = await accountForRefresh(TRAE.id, accountId)
       if (available) await trae.refreshAccountCredential(available.entry.credentialRef, pool, available.entry.id)
@@ -579,8 +610,10 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
     // 图片字节桥接：TRAE 上游**支持图片**（见 Issue #IKHDKC 的实测记录），
     // 但模态按模型判定（远端 `display_config.multimodal`），故这里只负责读字节。
     readImage: makeReadImage(ctx),
+    // 图片缩放桥接，与其他按体积设限的渠道一致（#1055）。
+    readImageRequest: makeReadImageRequest(ctx),
     accountPool: pool,
-    product: TRAE,
+    product: { ...TRAE, get maxMode() { return readTraeMaxContext(ctx).on } },
   })
 
   // ===== Cline（Cline 桌面端 / Cline API）服务 =====
@@ -774,12 +807,14 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
         return undefined
       }
     },
-    refresh: async (accountId?: string) => {
+    refresh: async (accountId?: string, _reason?: 'auth', signal?: AbortSignal) => {
       const entry = accountId === undefined ? undefined
         : pool.listAccountsByProvider(LOOMY.id).find(account => account.id === accountId)
       if (accountId !== undefined && entry === undefined) throw new Error('loomy: account no longer exists')
-      if (entry) await loomy.refreshAccountCredential(entry.credentialRef, pool, entry.id)
-      else await loomy.refresh()
+      // “探测暂时不可用”由 adapter 决定是否保留旧凭据：初始取号可以直接
+      // 交给 chat 判定，但 chat 自己回 401 时仍必须保留认证失败语义。
+      if (entry) await loomy.refreshAccountCredential(entry.credentialRef, pool, entry.id, signal)
+      else await loomy.refresh(signal)
       const resolved = await ctx.credentials.resolve(credentialRef(entry?.credentialRef ?? LOOMY.defaultCredentialRef))
       if (!resolved) throw new Error('loomy: credential no longer exists')
       return JSON.parse(resolved.value) as LoomyCredential
@@ -816,7 +851,10 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
         headers: { Accept: 'application/json', token: credential.access_token },
         signal: AbortSignal.timeout(30_000),
       })
-      if (!response.ok) return []
+      if (!response.ok) {
+        discardResponseBody(response)
+        return []
+      }
       return parseLoomyRemoteModels(await response.json())
     },
     // 图片字节桥接：按模型能力判定（远端 capabilities.input_modalities 含 image）。
@@ -853,7 +891,9 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
         reportLedgerAccount(RACCOON.id, available.entry.id)
         return available.credential as unknown as RaccoonCredential
       }
-      throwIfAllAccountsRateLimited(RACCOON, modelId)
+      // 429 的短冷却与 402 的次日额度共用同一张表；让解析侧保留
+      // RATE_LIMIT 语义，否则选号入口会把「等 60 秒」误报成「今天用完」。
+      throwIfAllAccountsRateLimited(RACCOON, modelId, 15 * 60_000)
       const resolved = await ctx.credentials.resolve(credentialRef(RACCOON.defaultCredentialRef))
       if (!resolved) return undefined
       try {
@@ -1013,6 +1053,11 @@ export function apply(ctx: Context, config: { disableOpencode?: boolean; outlet?
         // Token 账本（第 2 期）：回报「本笔请求解析出的账号」。
         reportLedgerAccount(GEMINI.id, available.entry.id)
         return available.credential as unknown as GeminiCredential
+      }
+      const anyAccount = await pool.getAvailableAccount(GEMINI.id, '')
+      if (anyAccount) {
+        reportLedgerAccount(GEMINI.id, anyAccount.entry.id)
+        return anyAccount.credential as unknown as GeminiCredential
       }
       const resolved = await ctx.credentials.resolve(credentialRef(GEMINI.defaultCredentialRef))
       if (!resolved) return undefined

@@ -309,5 +309,47 @@ for (const reasoning of [undefined, null, 4, {}]) {
 }
 check('internal reasoning blocks are not exposed as Chat text', toChatMessages([{ role: 'assistant', content: [{ type: 'reasoning', text: 'internal' }, { type: 'text', text: 'visible' }] }]), [{ role: 'assistant', content: 'visible' }])
 
+// An assistant turn whose visible answer is empty but whose reasoning is kept:
+// dropping the whole message here erased the promised reasoning_content.
+{
+  const onlyReasoning = [
+    { role: 'user', content: [{ type: 'text', text: 'q' }] },
+    { role: 'assistant', reasoning_content: 'thinking...', content: [{ type: 'text', text: '' }] },
+    { role: 'user', content: [{ type: 'text', text: 'and?' }] },
+  ]
+  const projected = toChatMessages(onlyReasoning, resolveImage, [])
+  check('an assistant turn with only reasoning_content still reaches the wire', projected, [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: null, reasoning_content: 'thinking...' },
+    { role: 'user', content: 'and?' },
+  ])
+}
+
+// The reasoning-only turn has to survive the repair too — it runs before the
+// projection on the real dispatch path, so dropping it here erased the
+// reasoning before toChatMessages ever saw it (#976 only guarded the projection).
+{
+  const onlyReasoning = [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: '', reasoning_content: 'thinking...' },
+    { role: 'user', content: 'and?' },
+  ]
+  check('the pairing repair keeps a reasoning-only turn', repairToolPairing(onlyReasoning).length, 3)
+
+  const reasoningWithDeadCall = [
+    { role: 'user', content: 'q' },
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'thought' }, callBlock('call_gone')] },
+    { role: 'user', content: 'and?' },
+  ]
+  const repaired = repairToolPairing(reasoningWithDeadCall)
+  check('the repair drops the dead call but keeps the reasoning block', repaired[1], {
+    role: 'assistant', content: [{ type: 'reasoning', text: 'thought' }],
+  })
+
+  // An empty turn with no reasoning must still go: the repair's original job.
+  check('a turn with no text, calls or reasoning is still dropped',
+    repairToolPairing([{ role: 'user', content: 'q' }, { role: 'assistant', content: '' }, { role: 'user', content: 'a' }]).length, 2)
+}
+
 console.log(failures === 0 ? '\nall projection checks passed' : `\n${failures} projection check(s) failed`)
 process.exitCode = failures === 0 ? 0 : 1

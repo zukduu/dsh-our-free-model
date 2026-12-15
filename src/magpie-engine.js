@@ -5,6 +5,7 @@ import { mkdir, readFile, writeFile, rename, link, unlink, realpath, rm } from '
 import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { restrictPermissions } from './open-external.js'
 import { loopbackFetch } from './loopback-fetch.js'
@@ -14,14 +15,6 @@ import {
 } from './magpie-policy.js'
 
 const vendor = fileURLToPath(new URL('../vendor/magpie/', import.meta.url))
-function readBrandIcon() {
-  try {
-    return `data:image/svg+xml;base64,${readFileSync(new URL('../icon.svg', import.meta.url)).toString('base64')}`
-  } catch {
-    return ''
-  }
-}
-const brandIcon = readBrandIcon()
 export const MAGPIE_UI_PREFIX = '/api/our-free-model/engine/ui/'
 const PREFIX_HINT = '__ofm_ui_prefix'
 const INTERNAL_KEY_ID = 'our-free-model-engine'
@@ -30,6 +23,7 @@ const MAX_ACTIVE = 128
 const MAX_HTML = 4 * 1024 * 1024
 const MAX_KEY_BODY = 64 * 1024
 const START_TIMEOUT = 45_000
+const STOP_TIMEOUT = 2500
 const hopHeaders = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -41,6 +35,15 @@ const credentialHeaders = new Set([
 
 function engineError(message, statusCode = 503) {
   return Object.assign(new Error(message), { statusCode })
+}
+
+async function waitForExit(exited) {
+  let timer
+  try {
+    return await Promise.race([exited.then(() => true), new Promise(resolve => { timer = setTimeout(resolve, STOP_TIMEOUT, false) })])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 function localPath(value) {
@@ -344,26 +347,11 @@ for (const name of ["pushState","replaceState"]) {
 }
 
 // Presentation only: the bundled assets, settings and sandbox pages stay intact.
+// This is the engine's own page, styled to sit inside the host panel: the host
+// supplies the theme tokens and its own toolbar, and a few rows upstream sizes
+// for a wide window are given a narrow-panel answer. Nothing here renames,
+// re-icons or hides anything the engine draws — the page stays magpie's.
 const engineAppearanceCSS = `
-:root[data-ofm-engine] :is(.top,.side-top) > .brand,
-:root[data-ofm-engine] #agents :is(.ag-menu,.import) > .ic[data-icon="magpie"],
-:root[data-ofm-engine] #addSheet .tile > .ic[data-icon="magpie"],
-:root[data-ofm-engine] #addSheet .tiles > [data-ofm-promotion],
-:root[data-ofm-engine] #about :is(.discord,.github),
-:root[data-ofm-engine] #nav button[data-view="plugins"] > span,
-:root[data-ofm-engine] #view-plugins :is(.pm-intro,.pm-sechead),
-:root[data-ofm-engine] #addProvider.has-new::after { display:none!important }
-:root[data-ofm-engine] #view-plugins > .ofm-plugin-source {
-  flex:none; margin:0 2px 10px; padding:7px 10px; border:1px solid var(--line-2);
-  border-radius:8px; background:var(--card-2); color:var(--fg-2);
-  font-size:11.5px; line-height:1.5; text-wrap:pretty;
-}
-:root[data-ofm-engine] #nav button[data-view="plugins"] > .nav-ic { display:block!important; flex:none }
-:root[data-ofm-engine] body:not(.side-nav) #nav button[data-view="plugins"] { display:inline-flex; align-items:center; justify-content:center; min-width:32px }
-:root[data-ofm-engine] #view-routing .rt-flier { display:none!important }
-:root[data-ofm-engine] #view-routing .rt-hub > .ofm-brand-icon { border-radius:6px; object-fit:cover; }
-:root[data-ofm-engine] #view-routing .rt-hub > b { white-space:normal; overflow:visible; overflow-wrap:anywhere; line-height:1.35; }
-:root[data-ofm-engine] .side-top:has(> .brand:only-child) { height:10px!important; min-height:0!important }
 :root[data-ofm-engine] :is(.top,.sidebar,.view,.row,.editor,.sheet,.dialog,.pop,.seg,button,input,textarea,select) { letter-spacing:0 }
 :root[data-ofm-engine] :is(.row,.editor,.sheet,.dialog,.pop) { border-radius:8px }
 :root[data-ofm-engine] :is(button,input,textarea,select) { font-family:var(--ui-font,var(--font)); }
@@ -485,111 +473,6 @@ function engineAppearanceBridge() {
   }).observe(root, { attributes: true, attributeFilter: ['data-theme'] })
 }
 
-function engineProductCopy(brandIcon) {
-  if (typeof window.t !== 'function' || typeof I18N === 'undefined') return
-  const translate = window.t
-  // Snapshot core templates before plugins register their own words. Replace
-  // product mentions before filling slots, never strings supplied by a user.
-  const templates = new Set(Object.values(I18N).flatMap(strings => Object.keys(strings)))
-  const brand = text => text.replace(
-    /(^|[^a-z0-9_{}./:@-])magpie(?!:\/\/)(?=$|[^a-z0-9_{}./@-])/gi,
-    (match, before, offset, full) => {
-      const rest = full.slice(offset + match.length)
-      // These are executable command names, not product copy.
-      return /^\s+(?:web|quota|accounts|serve|version|update|status|models|doctor|help)\b/i.test(rest)
-        ? match : before + 'Our Free Model'
-    })
-  window.t = function (source, values) {
-    if (!templates.has(source) || !/magpie/i.test(source)) return translate(source, values)
-    let text = brand(translate(source))
-    if (values) for (const key in values) text = text.split('{' + key + '}').join(values[key])
-    return text
-  }
-  // Cache the upstream English exactly as translateStatic does, so changing
-  // language continues to use the original translation keys.
-  for (const element of document.querySelectorAll('[data-t]')) {
-    if (element.dataset.en === undefined) element.dataset.en = element.textContent
-    if (templates.has(element.dataset.en)) element.textContent = window.t(element.dataset.en)
-  }
-  document.title = 'Our Free Model'
-  document.querySelector('link[rel="icon"]')?.remove()
-  const brandLabels = () => {
-    const plugins = document.querySelector('#nav button[data-view="plugins"]')
-    if (plugins) {
-      const label = translate('Plugins')
-      if (plugins.getAttribute('aria-label') !== label) plugins.setAttribute('aria-label', label)
-      if (plugins.getAttribute('title') !== label) plugins.setAttribute('title', label)
-    }
-    for (const element of document.querySelectorAll('.top > .brand > span:not(.logo),.side-top > .brand > span:not(.logo)')) {
-      if (element.textContent.trim() === 'magpie') element.textContent = 'Our Free Model'
-    }
-    for (const element of document.querySelectorAll('#agents button.field.import > .v')) {
-      if (element.textContent === 'magpie') element.textContent = 'Our Free Model'
-    }
-    for (const element of document.querySelectorAll('#view-routing .rt-hub > b')) {
-      if (element.textContent.trim() === 'magpie') element.textContent = 'Our Free Model'
-    }
-    for (const element of document.querySelectorAll('#view-routing .rt-hub > svg.rt-bird')) {
-      const image = document.createElement('img')
-      image.className = 'rt-bird ofm-brand-icon'
-      image.src = brandIcon
-      image.alt = ''
-      image.width = image.height = 26
-      element.replaceWith(image)
-    }
-    // Only the paid discovery section is hidden; an already configured partner
-    // is still an ordinary, fully editable provider elsewhere in the UI.
-    for (const heading of document.querySelectorAll('#addSheet .tiles > .kind')) {
-      if (heading.querySelector('b')?.textContent !== translate('Partners')) continue
-      heading.setAttribute('data-ofm-promotion', '')
-      if (heading.nextElementSibling?.classList.contains('grid')) heading.nextElementSibling.setAttribute('data-ofm-promotion', '')
-    }
-    const add = document.querySelector('#addProvider.has-new')
-    if (add?.hasAttribute('title')) add.removeAttribute('title')
-    pluginSource()
-  }
-  // The plugin market is magpie's community's, not this product's: say whose it
-  // is on every tab that offers third-party code. The built-in tab lists the
-  // engine's own switches, so it carries no such notice. The page redraws its
-  // children through replaceKeeping, so the note is put back when it goes.
-  const pluginSource = () => {
-    const view = document.querySelector('#view-plugins')
-    if (!view) return
-    const body = view.querySelector(':scope > .pm-body')
-    const tabs = [...view.querySelectorAll('.lib-tabs .opt')]
-    const active = tabs.findIndex(tab => tab.classList.contains('on'))
-    const notice = view.querySelector(':scope > .ofm-plugin-source')
-    if (!body || active === 0) { notice?.remove(); return }
-    const zh = /^zh/i.test(typeof locale === 'string' ? locale : document.documentElement.lang || '')
-    const text = zh
-      ? '这里的插件来自 magpie 社区（github.com/magpie-community/plugins），由社区作者维护，与 Our Free Model 无关：我们不提供这些插件，也不对其行为负责。'
-      : 'Plugins here come from the magpie community (github.com/magpie-community/plugins) and are maintained by their authors. They are not part of Our Free Model: we do not provide them and are not responsible for them.'
-    if (notice) { if (notice.textContent !== text) notice.textContent = text; return }
-    const note = document.createElement('p')
-    note.className = 'ofm-plugin-source'
-    note.setAttribute('role', 'note')
-    note.textContent = text
-    body.before(note)
-  }
-  const observer = new MutationObserver(brandLabels)
-  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'title'] })
-  brandLabels()
-}
-
-function engineDisplayControls() {
-  // The remote engine preset bypasses t(). Pass a display-only copy to its
-  // renderer; its id, callbacks and the provider store remain upstream's.
-  if (typeof window.tile !== 'function') return
-  const tile = window.tile
-  window.tile = function (preset) {
-    return tile.call(this, preset?.id === 'remote-magpie' ? {
-      ...preset,
-      name: preset.name.replace(/magpie/gi, 'Our Free Model'),
-      ...(preset.short ? { short: preset.short.replace(/magpie/gi, 'Our Free Model') } : {}),
-    } : preset)
-  }
-}
-
 function rewriteHTML(html, pathname, prefix, mount = MAGPIE_UI_PREFIX) {
   const plugin = pathname.startsWith('/_magpie/plugin/')
   const relativeRoot = plugin ? '../'.repeat(pathname.split('/').filter(Boolean).length - 1) : ''
@@ -599,15 +482,10 @@ function rewriteHTML(html, pathname, prefix, mount = MAGPIE_UI_PREFIX) {
   // inline code (CSP). Their bridge is served unchanged from their token folder.
   if (plugin) return html
   const main = pathname === '/' || pathname === '/index.html'
+  // The host's theme and its own toolbar; the page's own copy, icons and
+  // branding are left exactly as upstream draws them.
   const appearance = main
     ? `<style id="ofm-engine-appearance">${engineAppearanceCSS}</style><script>(${engineAppearanceBridge.toString()})();</script>` : ''
-  if (main) {
-    // Include the bundled pages' dictionaries, registered after core i18n.js.
-    html = html.replace(/<script\b[^>]*\bsrc=(["'])(?:\.\/)?app\.js(?:\?[^"']*)?\1[^>]*>\s*<\/script>/i,
-      match => `<script>(${engineProductCopy.toString()})(${JSON.stringify(brandIcon)});</script>${match}`)
-    html = html.replace(/<script\b[^>]*\bsrc=(["'])(?:\.\/)?start\.js(?:\?[^"']*)?\1[^>]*>\s*<\/script>/i,
-      match => `<script>(${engineDisplayControls.toString()})();</script>${match}`)
-  }
   const injection = `<base href="${prefix}"><script>${browserBridge(prefix, mount)}</script>${appearance}`
   return /<head\b[^>]*>/i.test(html)
     ? html.replace(/<head\b[^>]*>/i, match => match + injection)
@@ -641,7 +519,8 @@ function parseBodyJSON(body) {
 /**
  * Owns one private Magpie child. request() returns a Fetch Response; gateway()
  * is privileged adapter-only access. The caller admits trusted UI requests and
- * enforces its own origin policy before proxy(). close() is terminal.
+ * enforces its own origin policy before proxy(). pauseForUpgrade() pauses
+ * only the owned runtime, while close() disposes the whole engine and proxy.
  */
 export function createMagpieEngine({ dataDir, logger, binary } = {}) {
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) throw new TypeError('dataDir must be an absolute path')
@@ -657,6 +536,8 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
   let exited = null
   let starting = null
   let closing = null
+  let draining = null
+  let upgradePause = null
   let lock = null
   let closed = false
   let webURL = ''
@@ -666,7 +547,10 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
   const lifetime = new AbortController()
   let runController = null
   let recovering = Promise.resolve()
-  const active = new Set()
+  const active = new Map()
+  const cancelOwnedRequests = () => {
+    for (const [cancel, owned] of active) if (owned) cancel()
+  }
   const status = () => ({
     state, available: existsSync(executable) || (!binary && hasEnginePayload(fileURLToPath(new URL('../', import.meta.url)), entry)), version: metadata.version || null,
     revision: metadata.revision || null, error,
@@ -675,32 +559,47 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     // Only fixed messages: upstream stdout and stderr include credentials.
     try { logger?.info?.('Magpie engine started') } catch {}
   }
-  const assertOpen = () => {
-    if (closed || lifetime.signal.aborted) throw engineError('Engine is closed')
+  const assertOpen = (owned = false) => {
+    if (closed) throw engineError('Engine is closed')
+    if (owned && upgradePause) throw engineError('Engine is paused for upgrade')
   }
   const stopChild = async () => {
     const owned = child
     if (!owned) return
-    if (owned.exitCode === null && owned.signalCode === null) {
-      owned.kill()
-      let timer
-      await Promise.race([exited, new Promise(resolve => { timer = setTimeout(resolve, 2500) })])
-      clearTimeout(timer)
-      if (owned.exitCode === null && owned.signalCode === null) {
-        owned.kill('SIGKILL')
-        await exited
-      }
-    } else await exited
-    if (child === owned) child = null
+    const exit = exited
+    const alive = () => owned.exitCode === null && owned.signalCode === null
+    if (alive()) owned.kill('SIGTERM')
+    if (!await waitForExit(exit)) {
+      if (alive()) owned.kill('SIGKILL')
+      if (!await waitForExit(exit)) throw engineError('Magpie engine did not exit after SIGKILL')
+    }
+    child = exited = null
   }
-  const releaseLock = async () => {
-    if (!lock) return
-    await closeLease(lock)
-    lock = null
+  const stopRun = async () => {
+    await stopChild()
+    if (lock) {
+      await closeLease(lock)
+      lock = null
+    }
+    runController = null
+    cookie = gatewayKey = gatewayURL = webURL = ''
+  }
+  const drain = () => {
+    if (draining) return draining
+    runController?.abort()
+    draining = (async () => {
+      await starting?.catch(() => {})
+      await recovering
+      await stopRun()
+    })().finally(() => { draining = null })
+    return draining
   }
   const boot = async () => {
     await recovering
-    assertOpen()
+    assertOpen(true)
+    // A timed-out stop retains the child and lease until its exit is confirmed.
+    if (child || lock) await stopRun()
+    assertOpen(true)
     if (!binary && !existsSync(executable) && entry?.compressed) {
       try {
         executable = await materializeEngine({ pkgDir: fileURLToPath(new URL('../', import.meta.url)), dataDir, entry })
@@ -711,7 +610,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         // a sentence that names no cause and no next step.
         throw engineError(`Magpie engine binary could not be restored from its shipped shards for ${target}: ${String(cause?.message ?? cause)}. Reinstall the plugin (the engine ships as src/engine-parts/*.part inside the package), or rebuild it with \`node scripts/build-magpie-engine.mjs\` in a source checkout.`)
       }
-      assertOpen()
+      assertOpen(true)
     }
     if (!existsSync(executable)) {
       const why = binary
@@ -732,11 +631,12 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
       if (digest.digest('hex') !== entry.sha256) throw engineError('Magpie engine binary checksum mismatch')
     }
     await mkdir(home, { recursive: true, mode: 0o700 })
-    assertOpen()
+    assertOpen(true)
     lock = await ownerLease(home)
     const controller = new AbortController()
     runController = controller
     try {
+      assertOpen(true)
       const dirs = Object.fromEntries(['config', 'cache', 'data', 'state'].map(name => [name, path.join(home, name)]))
       for (const dir of [...Object.values(dirs), path.join(dirs.config, 'magpie')]) {
         await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -828,15 +728,18 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         MAGPIE_ADDR: `127.0.0.1:${gatewayPort}`, MAGPIE_WEB_KEY: webKey,
         MAGPIE_NO_SHORTCUT: '1',
       })
-      assertOpen()
+      assertOpen(true)
       child = spawn(executable, ['web', '--addr', `127.0.0.1:${webPort}`, '--no-open'], {
         cwd: home, env, stdio: 'ignore', shell: false, windowsHide: true,
       })
       const owned = child
       let spawnFailed = false
       exited = new Promise(resolve => {
-        child.once('error', () => { spawnFailed = true; resolve() })
-        child.once('exit', resolve)
+        owned.on('error', () => {
+          // A signal delivery error must not be mistaken for an exited child.
+          if (owned.pid === undefined) { spawnFailed = true; resolve() }
+        })
+        owned.once('exit', resolve)
       })
       exited.then(() => {
         if (child !== owned) return
@@ -844,19 +747,14 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         if (!closed && state === 'ready') {
           state = 'error'
           error = 'Magpie engine exited'
-          for (const cancel of active) cancel()
+          cancelOwnedRequests()
           // start() waits for this run's cleanup before acquiring a new lease.
-          recovering = (async () => {
-            await stopChild()
-            await releaseLock()
-            cookie = gatewayKey = gatewayURL = webURL = ''
-            if (runController === controller) runController = null
-          })().catch(() => { error = 'Magpie engine cleanup failed' })
+          recovering = stopRun().catch(() => { error = 'Magpie engine cleanup failed' })
         }
       })
       const deadline = Date.now() + START_TIMEOUT
       while (Date.now() < deadline) {
-        assertOpen()
+        assertOpen(true)
         if (spawnFailed || child.exitCode !== null || child.signalCode !== null) throw engineError('Magpie engine failed to start')
         try {
           // /api is not a route upstream; use its authenticated JSON /api/settings
@@ -867,7 +765,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
           })
           const body = await response.json()
           if (response.ok && body && typeof body === 'object' && !Array.isArray(body)) {
-            assertOpen()
+            assertOpen(true)
             if (controller.signal.aborted || spawnFailed || owned.exitCode !== null || owned.signalCode !== null) {
               throw engineError('Magpie engine failed to start')
             }
@@ -876,30 +774,26 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
             return status()
           }
         } catch {}
-        await new Promise(resolve => {
-          const timer = setTimeout(done, 100)
-          function done() { clearTimeout(timer); lifetime.signal.removeEventListener('abort', done); resolve() }
-          lifetime.signal.addEventListener('abort', done, { once: true })
-        })
+        await delay(100, undefined, { signal: controller.signal })
       }
       throw engineError('Magpie engine readiness timed out')
     } catch (failure) {
       controller.abort()
-      await stopChild()
-      await releaseLock()
-      if (runController === controller) runController = null
+      await stopRun()
       throw failure
     }
   }
   const start = () => {
-    if (closed) return Promise.reject(engineError('Engine is closed'))
+    try { assertOpen(true) } catch (failure) { return Promise.reject(failure) }
     if (state === 'ready') return Promise.resolve(status())
     if (starting) return starting
     state = 'starting'
     error = null
     starting = boot().catch(failure => {
-      if (!closed) { state = 'error'; error = failure.statusCode ? failure.message : 'Magpie engine could not start' }
-      throw engineError(error || 'Engine is closed')
+      assertOpen(true)
+      state = 'error'
+      error = failure.statusCode ? failure.message : 'Magpie engine could not start'
+      throw engineError(error)
     }).finally(() => { starting = null })
     return starting
   }
@@ -913,7 +807,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     }
     if (forbiddenFrame(options.headers || {}, pathname)) throw engineError('Framed engine API access is forbidden', 403)
     await start()
-    assertOpen()
+    assertOpen(true)
     if (active.size >= MAX_ACTIVE) throw engineError('Engine request limit reached', 503)
     const controller = new AbortController()
     const signal = AbortSignal.any([
@@ -922,7 +816,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     ])
     const finish = () => { active.delete(cancel); signal.removeEventListener('abort', finish) }
     const cancel = () => { controller.abort(); finish() }
-    active.add(cancel)
+    active.set(cancel, true)
     signal.addEventListener('abort', finish, { once: true })
     try {
       const headers = safeHeaders(options.headers)
@@ -994,10 +888,12 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     }
   }
   const proxy = async (req, res, subpath = '/', options = {}) => {
+    const owned = !options.connection
     let destination
     let pathname
     let prefix
     let forwardedBody
+    let proxyOrigin, privateHeaders
     // The mount outlives the try block: the response handler rewrites HTML for
     // it long after the preflight checks have finished.
     const mount = options.mount ?? MAGPIE_UI_PREFIX
@@ -1011,22 +907,31 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         throw engineError(POLICY_REFUSED, 403)
       }
       if (forbiddenFrame(req.headers, pathname)) throw engineError('Framed engine API access is forbidden', 403)
-      await start()
-      assertOpen()
+      if (options.connection) {
+        const connection = options.connection, target = new URL(connection.origin)
+        if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1' || !target.port || target.username || target.password || target.pathname !== '/' || target.search || target.hash || typeof connection.headersFor !== 'function') throw engineError('Invalid workbench connection', 503)
+        privateHeaders = connection.headersFor({ method: req.method, path: destination })
+        proxyOrigin = target.origin
+      } else {
+        await start()
+        proxyOrigin = webURL
+        privateHeaders = { cookie }
+      }
+      assertOpen(owned)
       if (req.aborted || res.destroyed) return
       if (active.size >= MAX_ACTIVE) throw engineError('Engine request limit reached')
       if (callerKeysMutation(req.method, pathname) || policyMutation(req.method, pathname)) {
         const controller = new AbortController()
         const cancel = () => controller.abort()
-        active.add(cancel)
+        active.set(cancel, owned)
         try {
           forwardedBody = await readRequestBody(req, MAX_KEY_BODY, AbortSignal.any([
-            lifetime.signal, runController.signal, controller.signal,
+            lifetime.signal, ...(owned && runController ? [runController.signal] : []), ...(options.signal ? [options.signal] : []), controller.signal,
           ]))
           if (callerKeysMutation(req.method, pathname)) protectInternalKey(forwardedBody)
           else assertEngineMutation(req.method, pathname, parseBodyJSON(forwardedBody))
         } finally { active.delete(cancel) }
-        assertOpen()
+        assertOpen(owned)
       }
     } catch (failure) {
       if (!res.headersSent && !res.destroyed) {
@@ -1039,9 +944,9 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
     }
     return new Promise(resolve => {
       const headers = safeHeaders(req.headers)
-      headers.cookie = cookie
-      headers.origin = webURL
-      headers.referer = `${webURL}/`
+      Object.assign(headers, privateHeaders)
+      headers.origin = proxyOrigin
+      headers.referer = `${proxyOrigin}/`
       headers['accept-encoding'] = 'identity'
       if (forwardedBody) headers['content-length'] = String(forwardedBody.length)
       if (pathname === '/' || pathname === '/index.html') {
@@ -1049,7 +954,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         delete headers['if-modified-since']
         delete headers.range
       }
-      const upstream = http.request(webURL + destination, { method: req.method, headers, agent: false })
+      const upstream = http.request(proxyOrigin + destination, { method: req.method, headers, agent: false })
       let incoming
       let done = false
       const finish = () => {
@@ -1062,7 +967,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         resolve()
       }
       const cancel = () => { upstream.destroy(); incoming?.destroy(); if (!res.destroyed) res.destroy(); finish() }
-      active.add(cancel)
+      active.set(cancel, owned)
       req.once('aborted', cancel)
       req.once('error', cancel)
       res.once('close', cancel)
@@ -1089,8 +994,8 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
         }
         try {
           if (outgoing.location) {
-            const url = new URL(outgoing.location, webURL + destination)
-            if (url.origin === webURL || String(outgoing.location).startsWith('/')) {
+            const url = new URL(outgoing.location, proxyOrigin + destination)
+            if (url.origin === proxyOrigin || String(outgoing.location).startsWith('/')) {
               const rewritten = localPath(url.pathname + url.search)
               outgoing.location = prefix + rewritten.slice(1) + url.hash
             }
@@ -1098,7 +1003,7 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
           if (pathname.startsWith('/_magpie/plugin/') && outgoing['content-security-policy']) {
             const host = String(req.headers.host || '')
             if (!/^[a-zA-Z0-9.[\]:-]+$/.test(host)) throw engineError('Invalid proxy host', 400)
-            const source = new URL(webURL).host + '/_magpie/plugin/'
+            const source = new URL(proxyOrigin).host + '/_magpie/plugin/'
             outgoing['content-security-policy'] = outgoing['content-security-policy'].replaceAll(source, host + prefix + '_magpie/plugin/')
           }
           const html = /\btext\/html\b/i.test(outgoing['content-type'] || '') &&
@@ -1143,29 +1048,52 @@ export function createMagpieEngine({ dataDir, logger, binary } = {}) {
       else req.pipe(upstream)
     })
   }
+  const pauseForUpgrade = async () => {
+    assertOpen(true)
+    const wasRunning = state === 'ready' || starting !== null
+    const resume = async ({ restart = true } = {}) => {
+      if (upgradePause !== resume) return
+      upgradePause = null
+      if (wasRunning && restart && !closed) return start()
+    }
+    upgradePause = resume
+    if (wasRunning || child || lock) state = 'stopping'
+    cancelOwnedRequests()
+    try {
+      await drain()
+      assertOpen()
+      if (state === 'stopping') {
+        state = 'stopped'
+        error = null
+      }
+      return resume
+    } catch (failure) {
+      upgradePause = null
+      if (!closed) {
+        state = 'error'
+        error = failure.statusCode ? failure.message : 'Magpie engine could not stop'
+      }
+      throw failure
+    }
+  }
   const close = () => {
     if (closing) return closing
     closed = true
     state = 'closing'
     lifetime.abort()
-    runController?.abort()
-    for (const cancel of active) cancel()
-    closing = (async () => {
-      if (starting) await starting.catch(() => {})
-      await recovering
-      await stopChild()
-      await releaseLock()
-      cookie = gatewayKey = gatewayURL = webURL = ''
+    for (const cancel of active.keys()) cancel()
+    closing = drain().then(() => {
       state = 'closed'
       return status()
-    })()
+    })
+    closing.catch(() => { closing = null })
     return closing
   }
   const gateway = () => {
     if (state !== 'ready' || closed) throw engineError('Magpie engine is not running')
     return { url: gatewayURL, key: gatewayKey }
   }
-  return { start, status, close, request, proxy, gateway }
+  return { start, status, pauseForUpgrade, close, request, proxy, gateway }
 }
 
 /**

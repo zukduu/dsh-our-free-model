@@ -58,19 +58,30 @@ check('pageIdsFor appends plugin pages to the core whitelist', () => {
 
 check('the sidebar renders plugin pages from the summary, not a hardcoded list', () => {
   assert.match(shell, /pluginPages: PluginPage\[\] = \[\]/)
-  assert.match(shell, /label: '插件'/)
+  assert.match(shell, /label: t\('nav\.pluginsGroup'\)/)
   assert.match(shell, /items: pluginPages\.map\(entry => \(\{ id: entry\.id, name: entry\.title, icon: pageIcon\(entry\.icon\) \}\)\)/)
 })
 
 check('App navigates against the derived list', () => {
   assert.match(app, /pageIdsFor/)
-  assert.match(app, /pageIds\.includes\(next\)/)
+  assert.match(app, /const target = next === 'local-models' \|\| next === 'multimodal-studio' \? 'local-hub' : next/)
+  assert.match(app, /pageIds\.includes\(target\)/)
+  assert.match(app, /navigate\(target\)/)
   assert.doesNotMatch(app, /navigationPages\.includes/)
 })
 
 check('App resolves a plugin page to the sandbox host', () => {
-  assert.match(app, /pluginPage = pluginPages\.find\(entry => entry\.id === page\)/)
-  assert.match(app, /<PluginPage page=\{pluginPage\} onNotice=\{setNotice\} \/>/)
+  assert.match(app, /pluginPages\.find\(entry => entry\.id === name\)/)
+  assert.match(app, /pages\['plugin-page'\]\.Component/)
+})
+
+check('the feedback entry is behind its switch and not in the core sidebar', () => {
+  const block = /const CORE_NAVIGATION: NavGroup\[\] = \[([\s\S]*?)\n\]/.exec(shell)
+  assert.ok(block, 'CORE_NAVIGATION must be a literal array')
+  assert.equal(block[1].includes("id: 'feedback'"), false, 'feedback must not be in the core sidebar')
+  assert.match(shell, /export const FEEDBACK_ENABLED = true/)
+  assert.match(shell, /FEEDBACK_ENABLED\s*\?\s*\[\{ id: 'feedback'/) // page stays behind the switch
+  assert.match(app, /name === 'feedback' && !FEEDBACK_ENABLED/) // route cannot outlive the entry
 })
 
 console.log(`\nok ${checks}/${checks} navigation invariants hold`)

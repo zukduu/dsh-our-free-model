@@ -1,8 +1,24 @@
 import { listProviders, getProvider } from '../../src/providers/index.js'
 import { fetchProviderModels, testProvider } from '../../src/aggregate.js'
+import { canAutoRouteLocal, createLocalModels, localDefaultAfter, managedLocalAt, normalizeLocalBaseUrl } from '../../src/local-models.js'
 import { isDeniedChannel } from '../../src/magpie-policy.js'
 
-const fail = message => Object.assign(new Error(message), { statusCode: 400 })
+const EN = {
+  '模型清单必须为不超过 300 项的模型名称数组': 'The model list must be an array of up to 300 model names',
+  '请选择供应商': 'Select a provider',
+  '此渠道不在本应用的提供范围内': 'This channel is not offered by this app',
+  '未知供应商': 'Unknown provider',
+  '此渠道请使用订阅账号导入': 'Import a subscription account for this channel instead',
+  '不支持的供应商设置字段': 'Unsupported provider setting field',
+  'enabled 必须为布尔值': 'enabled must be a boolean',
+  'API Key 格式无效': 'Invalid API key format',
+  'API 地址无效': 'Invalid API URL',
+  '托管运行器需要 HTTP(S) 回环或受支持的私网 IP 地址': 'Managed runners require an HTTP(S) loopback or supported private IP address',
+  '请输入有效的 HTTP 或 HTTPS 地址': 'Enter a valid HTTP or HTTPS URL',
+  'API 地址不能包含凭据、查询参数或片段': 'The API URL cannot contain credentials, query parameters or fragments',
+  '供应商没有可用的模型列表接口': 'The provider has no model-listing endpoint',
+}
+const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode, en: EN[message] })
 const modelsOf = value => {
   if (!Array.isArray(value) || value.length > 300 || value.some(id => typeof id !== 'string' || !id.trim() || id.length > 300 || /[\0\r\n]/.test(id))) {
     throw fail('模型清单必须为不超过 300 项的模型名称数组')
@@ -21,7 +37,23 @@ export function publicProviders(section) {
   }]))
 }
 
-export function createProviderManagement({ stores, runtime, persist }) {
+export function createProviderManagement({ stores, runtime, persist, localModels }) {
+  const empty = {}
+  const readAggregate = () => stores.settings.get().aggregate ?? empty
+  const writeAggregate = aggregate => {
+    persist({ aggregate })
+    runtime.syncAggregateCatalog()
+  }
+  // D supplies its shared instance so legacy discovery and local actions share
+  // the same cache and provider lock. Standalone callers can still use this factory.
+  const locals = localModels ?? createLocalModels({
+    readAggregate,
+    commitAggregate(expected, next) {
+      if (readAggregate() !== expected) return false
+      writeAggregate(next)
+      return true
+    },
+  })
   const get = id => {
     if (typeof id !== 'string') throw fail('请选择供应商')
     // A channel this build does not offer is unknown here, exactly as it is
@@ -32,12 +64,13 @@ export function createProviderManagement({ stores, runtime, persist }) {
     return provider
   }
   function write(id, value) {
-    const section = stores.settings.get().aggregate ?? {}
+    const section = readAggregate()
     const providers = { ...section.providers }
     if (value === null) delete providers[id]
     else providers[id] = value
-    persist({ aggregate: { ...section, providers } })
-    runtime.syncAggregateCatalog()
+    const currentDefault = section.localDefaultModelId
+    const localDefaultModelId = localDefaultAfter(currentDefault, id, value)
+    writeAggregate({ ...section, providers, ...(currentDefault === undefined ? {} : { localDefaultModelId }) })
     return { configured: publicProviders(stores.settings.get().aggregate) }
   }
   return {
@@ -75,6 +108,18 @@ export function createProviderManagement({ stores, runtime, persist }) {
           if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash || parsed.search) throw fail('API 地址不能包含凭据、查询参数或片段')
         }
         next.baseUrl = raw.replace(/\/+$/, '')
+        const managed = managedLocalAt(provider.id, previous)
+        if (managed) {
+          try {
+            next.baseUrl = normalizeLocalBaseUrl(raw || provider.baseUrl)
+          } catch {
+            throw fail('托管运行器需要 HTTP(S) 回环或受支持的私网 IP 地址')
+          }
+          if (next.baseUrl !== managed.baseUrl) {
+            delete next.discovered
+            next.managedLocal = { baseUrl: next.baseUrl, protocol: null, catalogAt: null, catalog: null }
+          }
+        }
       }
       if (patch.models !== undefined) next.models = modelsOf(patch.models)
       // A changed endpoint or credential invalidates the old connectivity verdict.
@@ -91,12 +136,25 @@ export function createProviderManagement({ stores, runtime, persist }) {
       return result
     },
     async discover({ providerId }, signal) {
-      get(providerId)
-      const started = stores.settings.get().aggregate?.providers?.[providerId]
-      const ids = await fetchProviderModels(stores.settings.get().aggregate, providerId, { signal })
+      const { id } = get(providerId)
+      const started = readAggregate().providers?.[id]
+      if (managedLocalAt(id, started) && started.enabled === true) {
+        try {
+          const view = await locals.refresh({ providerId: id }, { signal })
+          const local = view.providers.find(row => row.id === id)
+          if (local.status === 'online') return { models: local.models.filter(canAutoRouteLocal).map(row => row.modelId) }
+        } catch (error) {
+          if (error?.code === 'busy' || error?.code === 'stale_configuration') {
+            throw Object.assign(error, { statusCode: 409, en: error.message })
+          }
+          if (error?.code !== 'request_timeout') throw error
+        }
+        return { models: null, note: '供应商没有可用的模型列表接口' }
+      }
+      const ids = await fetchProviderModels(readAggregate(), id, { signal })
       if (ids === null) return { models: null, note: '供应商没有可用的模型列表接口' }
-      const current = stores.settings.get().aggregate?.providers?.[providerId]
-      if (current && current === started && !signal?.aborted) write(providerId, { ...current, discovered: ids.slice(0, 300) })
+      const current = readAggregate().providers?.[id]
+      if (current && current === started && !signal?.aborted) write(id, { ...current, discovered: ids.slice(0, 300) })
       return { models: ids }
     },
   }

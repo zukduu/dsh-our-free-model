@@ -252,6 +252,21 @@ check('a loopback http override stays allowed for local mirrors', () => {
   assert.equal(store.sources()[0], 'http://127.0.0.1:8099/announcements.json')
   fs.rmSync(dir, { recursive: true, force: true })
 })
+check('a hostname that merely starts with 127. is not loopback', () => {
+  // The plaintext exception exists because a loopback request never leaves the
+  // machine. `127.0.0.1.evil.example` is a name, not an address: it resolves
+  // wherever its owner points it, so the prefix test carried the http override
+  // off the machine and the exception with it.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-feed-'))
+  for (const feedUrl of ['http://127.0.0.1.evil.example/feed.json', 'http://127.example.com/x.json']) {
+    const store = new AnnouncementFeed({ settings: () => ({ feedUrl }), cacheFile: path.join(dir, 'f.json'), log: () => {} })
+    assert.deepEqual(store.sources(), DEFAULT_FEED_SOURCES, `${feedUrl} must be refused`)
+  }
+  // A real 127/8 address is still loopback, whatever the last octet.
+  const store = new AnnouncementFeed({ settings: () => ({ feedUrl: 'http://127.9.8.7:8099/a.json' }), cacheFile: path.join(dir, 'f.json') })
+  assert.equal(store.sources()[0], 'http://127.9.8.7:8099/a.json')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
 
 check('an announcement that expires while the process runs stops rendering (view recheck)', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-feed-'))
@@ -267,6 +282,49 @@ check('an announcement that expires while the process runs stops rendering (view
   assert.deepEqual(store.view({}).items.map(row => row.id), ['kept', 'plain'], 'expired item filtered at read time')
   assert.equal(store.view({}).unread, 2)
   assert.equal(store.view({ ackedIds: ['kept'] }).unread, 1)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+// A retracted announcement cannot reach an install that already cached the
+// item: the cache is a snapshot of the old document, so it carries no
+// `expiresAt` to filter on and the urgent modal keeps opening on every visit.
+// The fix bounds the right to interrupt at the consumer instead of trusting a
+// snapshot indefinitely.
+check('a stale cache keeps the entry but loses the right to interrupt (retraction reaches old caches)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-feed-stale-'))
+  const cacheFile = path.join(dir, 'f.json')
+  const write = fetchedAt => fs.writeFileSync(cacheFile, JSON.stringify({
+    fetchedAt, source: 'raw',
+    // Exactly the shape an install would hold: no expiresAt, because the
+    // retraction had not been written yet when this copy was fetched.
+    announcements: [item({ id: 'retracted', level: 'urgent', holdSeconds: 5 }), item({ id: 'normal' })],
+  }))
+  const open = () => {
+    const store = new AnnouncementFeed({ settings: () => ({}), cacheFile, onArrival: () => {}, defaultSources: CONTROLLED_DEFAULTS })
+    store.load()
+    return store.view({}).items
+  }
+
+  // Fresh copy: the urgent item is allowed to interrupt.
+  write(Date.now())
+  assert.equal(open().find(row => row.id === 'retracted').muted, undefined, 'a fresh snapshot still raises the modal')
+  assert.equal(open().find(row => row.id === 'normal').muted, undefined, 'non-urgent rows are never muted')
+
+  // One hour old: still inside the window, still allowed (absorbs one missed poll).
+  write(Date.now() - 60 * 60_000)
+  assert.equal(open().find(row => row.id === 'retracted').muted, undefined)
+
+  // Past the window: listed, but muted — this is what stops a retracted
+  // announcement from interrupting forever on an unreachable network.
+  write(Date.now() - 3 * 60 * 60_000)
+  const stale = open()
+  assert.ok(stale.some(row => row.id === 'retracted'), 'the entry is still listed; only the interruption is withheld')
+  assert.equal(stale.find(row => row.id === 'retracted').muted, true, 'a stale snapshot may not open a full-screen modal')
+  assert.equal(stale.find(row => row.id === 'normal').muted, undefined, 'muting is scoped to urgent rows')
+
+  // A cache that never completed a poll is not trustworthy either.
+  write(0)
+  assert.equal(open().find(row => row.id === 'retracted').muted, true, 'never-fetched cache cannot interrupt')
   fs.rmSync(dir, { recursive: true, force: true })
 })
 

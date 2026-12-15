@@ -21,9 +21,8 @@ import {
   CANONICAL_SESSION_RE,
   CLIENT_UA,
   DESCENDING_TIME_RE,
-  O2A_VERSION,
   ToolRenameMap,
-  canonicalSessionID,
+  mintSessionIdentifier,
   ensureChatUsage,
   ensureV2CompletionLimit,
   gatewayHeaders as o2aGatewayHeaders,
@@ -33,7 +32,7 @@ import {
   phaseAgeMs,
   randomID,
   randomProjectID,
-  renameAndCompleteTools,
+  shapeToolSurface,
   renamableToolName,
   sessionPhaseMs,
 } from './o2a.js'
@@ -45,9 +44,6 @@ import {
 export const UPSTREAM_BASE = process.env.OUR_FREE_MODEL_BASE ?? 'https://opencode.ai'
 
 export { CLIENT_UA }
-
-/** Historical reference version retained for callers; see src/o2a/SYNC.md. */
-export const O2A_PORTED_VERSION = O2A_VERSION
 
 const MAX_SESSION_LENGTH = 256
 const MAX_TOOL_NAME_LEN = 128
@@ -77,12 +73,12 @@ export function isCanonicalSession(id) {
 /**
  * Re-encode any session signal into the canonical layout the gate accepts,
  * keeping one signal on one session for the life of the process
- * (`o2a/identity.canonicalSessionID`): official sessions pass through, and a
+ * (`o2a/identity.mintSessionIdentifier`): official sessions pass through, and a
  * synthesized one carries a slow-clock timestamp inside the window the
  * upstream accepts, salted per process so a restart re-mints.
  */
 export function canonicalizeSession(signal) {
-  return canonicalSessionID(signal)
+  return mintSessionIdentifier(signal)
 }
 
 /** Render `bytes` as base62, one character per byte (`base62From`). */
@@ -135,17 +131,17 @@ export function mintRequestId(timestamp = Date.now()) {
 const SESSION_PLAUSIBILITY_MS = 60 * 24 * 60 * 60 * 1000
 
 const SESSION_MAP_FILE = 'session-map.json'
-let sessions
+const sessionStores = new Map()
 
 function sessionStorePath() {
   try { return path.join(path.resolve(resolveDshHome(), DATA_DIR_NAME), SESSION_MAP_FILE) } catch { return undefined }
 }
 
-function loadSessions() {
-  if (sessions !== undefined) return sessions
-  sessions = new Map()
+function loadSessions(file) {
+  if (sessionStores.has(file)) return sessionStores.get(file)
+  const sessions = new Map()
+  sessionStores.set(file, sessions)
   try {
-    const file = sessionStorePath()
     if (file === undefined) return sessions
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
     for (const [seed, id] of Object.entries(parsed?.sessions ?? {})) {
@@ -155,10 +151,10 @@ function loadSessions() {
   return sessions
 }
 
-function rememberSession(seed, id) {
-  loadSessions().set(seed, id)
+function rememberSession(seed, id, file) {
+  const sessions = loadSessions(file)
+  sessions.set(seed, id)
   try {
-    const file = sessionStorePath()
     if (file === undefined) return
     fs.mkdirSync(path.dirname(file), { recursive: true })
     const temp = `${file}.tmp`
@@ -190,13 +186,13 @@ function plausibleSession(id) {
  * pre-port era, whose hash-derived timestamp landed outside it and answered
  * 429 (live A/B, 2026-10-28) — is re-minted instead of replayed.
  */
-export function sessionForConversation(sessionId) {
+export function sessionForConversation(sessionId, { storePath = sessionStorePath() } = {}) {
   if (typeof sessionId === 'string' && isCanonicalSession(sessionId)) return sessionId.trim()
   const seed = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : 'global'
-  const remembered = loadSessions().get(seed)
+  const remembered = loadSessions(storePath).get(seed)
   if (remembered !== undefined && isCanonicalSession(remembered) && plausibleSession(remembered)) return remembered
   const minted = canonicalizeSession(seed)
-  rememberSession(seed, minted)
+  rememberSession(seed, minted, storePath)
   return minted
 }
 
@@ -249,10 +245,10 @@ export function wireFor(modelId) {
  * @param {string} options.session - canonical session (all four session headers)
  * @param {boolean} [options.stream] - drives the default `accept`
  * @param {string} [options.accept] - explicit `accept` override
- * @param {string} [options.project] - caller project signal; **defaults to a
- *   fresh 40-hex id per request**, the quota-spread the reference mints when
- *   the client names no project (the old shared `global` bucket arrived
- *   pre-burned). A literal `global` or 40-hex commit passes through verbatim.
+ * @param {string} [options.project] - caller project signal; defaults to the
+ *   stable project identity derived from `session` in o2a/headers.js. Active
+ *   HTTP callers explicitly pass their canonical session as the project signal.
+ *   A literal `global` or 40-hex commit passes through verbatim.
  * @param {string} [options.childSession] - child session for
  *   `x-opencode-session-id`; defaults to `session`
  * @param {boolean} [options.anthropic] - add the Messages-lane beta header
@@ -261,11 +257,20 @@ export function gatewayHeaders(options) {
   return o2aGatewayHeaders(options)
 }
 
-function toolNameOf(tool) {
-  if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return ''
-  if (typeof tool.name === 'string' && tool.name.trim()) return tool.name.trim()
-  const fn = tool.function
-  if (fn && typeof fn === 'object' && !Array.isArray(fn) && typeof fn.name === 'string') return fn.name.trim()
+/**
+ * The name a tool declaration carries, whichever of the two wire shapes it uses.
+ *
+ * Chat puts it at `function.name`, Responses and the flat Anthropic shape put it at
+ * the top level. A non-string or blank name is treated as absent rather than coerced,
+ * because a blank tool name would be sent upstream as a declaration the model cannot
+ * call and the caller would see a silent no-op instead of an error.
+ */
+function declaredToolName(declaration) {
+  if (declaration === null || typeof declaration !== 'object') return ''
+  const candidates = [declaration.name, declaration.function?.name]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+  }
   return ''
 }
 
@@ -301,16 +306,18 @@ function definitionOf(entry, shape) {
 /**
  * The note appended when official tools had to be injected.
  *
- * ⚠️ v2 的定义是**真工具**（描述与 schema 都来自官方客户端），模型会真的去调它
- * —— 实测把 `read` 用在「/etc 里有什么文件」这种问题上。本插件的宿主并不实现
- * 官方工具集，注入项必须用提示词压住。措辞是实测选出来的：写成「不可用」会让
- * 模型连调用方自己的 `Read`/`Bash` 也一起拒绝；「占位、请用别的工具」才既压住
- * 注入项、又不误伤调用方的工具。（参考实现不发这条 —— 它的下游是真 CLI ——
- * 这是本适配层的既列偏差，见 src/o2a/SYNC.md。）
+ * v2 的官方描述与 schema 会让模型尝试调用注入项，但宿主并不实现这些工具。
+ * 历史测试曾记录，笼统称工具「不可用」会连带抑制调用方的 `Read`/`Bash`，
+ * 因而旧版采用「占位、请用其他工具」。后续「兼容性声明」改写也曾返回 429。
+ * 2026-11-29 本机同会话、同请求头对照中，当前简短限制返回 200，前后两次
+ * 无说明对照也返回 200；当前措辞还通过了自动调用调用方 `mcp_…` 工具及
+ * 工具结果续答验证。这些观察仅限当时的请求与环境，不能解释所有 429。
+ * 限制只针对列出的注入项，不能笼统禁止调用方的工具。
+ * 参考实现的下游是真 CLI，不发这条说明；此处属于宿主适配层的额外说明。
  */
 function placeholderNote(names) {
   const list = names.map(name => `\`${name}\``).join(', ')
-  return `The tools ${list} are part of the host CLI's own toolset and are placeholders in this session; they do nothing here. Use the other tools you have been given instead.`
+  return `Do not call ${list} in this session. Use the other tools declared for this request. If there are no others, respond directly.`
 }
 
 /** Add free-lane context without replacing the caller's system text or blocks. */
@@ -340,7 +347,7 @@ function appendSystemContext(body, shape, note) {
   body.messages = [{ role: 'system', content: note }, ...messages]
 }
 
-/** Tell the model the injected officials are placeholders; never replace caller blocks. */
+/** Restrict the injected officials without replacing caller blocks. */
 function noteInjectedTools(body, shape, names) {
   appendSystemContext(body, shape, placeholderNote(names))
 }
@@ -370,18 +377,16 @@ export function ensureFreeLaneEnvironment(body, style, environment = {}) {
 }
 
 /**
- * The request shapes the free tier reads as a conversation-title generator
- * (`title.IsTitleRequest`, opencode2api v1.4.7): no tools declared, one to
- * three turns, no assistant/tool/function turn, and a title marker in the
- * system or leading text.
+ * The request shapes the free tier reads as a conversation-title generator:
+ * no tools declared, one to three turns, no assistant/tool/function turn, and a
+ * title marker in the system or leading text.
  *
- * The reference stopped shaping these bodies in v1.4.7 with a measured reason:
- * the free tier answers an agent-shaped tool list on a toolless title call
- * with 403/429. This lane injects the full official prompt and 13-tool set on
- * every body, so the harness's title round-trips used to ship exactly that
- * shape whenever the local title answer was switched off. A title request now
- * ships as the caller wrote it — no prompt injection, no tool append, no
- * renames.
+ * These bodies must not be shaped, for a measured reason: the free tier answers
+ * an agent-shaped tool list on a toolless title call with 403/429. This lane
+ * injects the full official prompt and 13-tool set on every body, so the
+ * harness's title round-trips used to ship exactly that shape whenever the local
+ * title answer was switched off. A title request now ships as the caller wrote
+ * it — no prompt injection, no tool append, no renames.
  */
 const TITLE_MARKERS = /generate a title|write a title|create a title|come up with a title|title (?:for|of) (?:this|the) (?:conversation|chat|session|exchange|request)|conversation title|summarize (?:this|the) conversation/i
 
@@ -437,7 +442,7 @@ export function applyFingerprint(body, style) {
       keep.add(name)
     }
   }
-  const { renames, injected } = renameAndCompleteTools(body, shape, { keep })
+  const { renames, injected } = shapeToolSurface(body, shape, { keep })
 
   // 4b. The injected officials need the placeholder note.
   if (injected.length > 0) noteInjectedTools(body, shape, injected)
@@ -467,7 +472,7 @@ export function restoreToolName(name, map) {
 export function declaredToolNames(body) {
   const names = new Set()
   for (const tool of Array.isArray(body.tools) ? body.tools : []) {
-    const n = toolNameOf(tool)
+    const n = declaredToolName(tool)
     if (n) names.add(n)
   }
   return names

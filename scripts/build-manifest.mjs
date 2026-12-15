@@ -37,8 +37,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { parseManifest, signManifest, verifyManifestSignature, PINNED_MANIFEST_PUBLIC_KEY } from '../src/updater.js'
+import { compareVersions } from '../src/semver.js'
+import { parseManifest, signManifest, verifyManifestSignature, PINNED_MANIFEST_PUBLIC_KEY, MAX_FILES } from '../src/updater.js'
 import { publishedBytes } from './lib/published-bytes.mjs'
 
 const root = path.join(fileURLToPath(new URL('..', import.meta.url)))
@@ -46,25 +48,30 @@ const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
 const manifestPath = path.join(root, 'feed', 'manifest.json')
 const integrityPath = path.join(root, 'catalog', 'integrity.json')
 
-// The desktop installers embed their version from three files of their own
-// (tauri names the dmg by it, NSIS reports it, the app's updater compares
-// with it). A release whose desktop version lags package.json ships an
-// installer that calls itself the previous version — the 2.8.3 miss — so
-// the release gate refuses to run until the four agree.
-const desktopRoot = path.join(root, 'packages', 'desktop')
-const desktopVersions = {
-  'package.json': JSON.parse(fs.readFileSync(path.join(desktopRoot, 'package.json'), 'utf8')).version,
-  'src-tauri/tauri.conf.json': JSON.parse(fs.readFileSync(path.join(desktopRoot, 'src-tauri', 'tauri.conf.json'), 'utf8')).version,
-  'src-tauri/Cargo.toml': /^version = "(.+)"$/m.exec(fs.readFileSync(path.join(desktopRoot, 'src-tauri', 'Cargo.toml'), 'utf8'))[1],
-  'src-tauri/Cargo.lock': (() => {
-    const lock = fs.readFileSync(path.join(desktopRoot, 'src-tauri', 'Cargo.lock'), 'utf8')
+// The desktop installer and its embedded service each read their own version
+// metadata. Require those values to match the release before building or
+// checking the manifest.
+const desktopRoot = 'packages/desktop'
+const standaloneRoot = 'packages/standalone'
+const read = file => fs.readFileSync(path.join(root, file), 'utf8')
+const versionOf = file => JSON.parse(read(file)).version
+const standaloneLock = JSON.parse(read(`${standaloneRoot}/package-lock.json`))
+const releaseVersions = {
+  [`${desktopRoot}/package.json`]: versionOf(`${desktopRoot}/package.json`),
+  [`${desktopRoot}/src-tauri/tauri.conf.json`]: versionOf(`${desktopRoot}/src-tauri/tauri.conf.json`),
+  [`${desktopRoot}/src-tauri/Cargo.toml`]: /^version = "(.+)"$/m.exec(read(`${desktopRoot}/src-tauri/Cargo.toml`))[1],
+  [`${desktopRoot}/src-tauri/Cargo.lock`]: (() => {
+    const lock = read(`${desktopRoot}/src-tauri/Cargo.lock`)
     const entry = lock.indexOf('name = "ofm-desktop"')
     return /^version = "(.+)"$/m.exec(lock.slice(entry))[1]
   })(),
+  [`${standaloneRoot}/package.json`]: versionOf(`${standaloneRoot}/package.json`),
+  [`${standaloneRoot}/package-lock.json (version)`]: standaloneLock.version,
+  [`${standaloneRoot}/package-lock.json (root package version)`]: standaloneLock.packages?.['']?.version,
 }
-for (const [file, version] of Object.entries(desktopVersions)) {
+for (const [file, version] of Object.entries(releaseVersions)) {
   if (version !== pkg.version) {
-    console.error(`packages/desktop/${file} is version ${version}, but package.json is ${pkg.version} — the installers would ship the wrong version; bump them together`)
+    console.error(`${file} is version ${version}, but package.json is ${pkg.version} — bump the release versions together`)
     process.exit(1)
   }
 }
@@ -105,13 +112,39 @@ for (const rel of shipped) {
   else if (stat.isFile()) addFile(rel)
 }
 
-/** Every file under a listed directory, however deep. */
+/** Every file under a listed directory, however deep.
+ *
+ * Gitignored paths are skipped: a listed directory may also hold runtime state
+ * the checkout happens to carry — `vendor/ofm-native/bundles/`, `_journals/`
+ * and `_staging/` are written by the native runtime and ignored by git, and
+ * shipping them would both inflate the manifest past the updater's file cap and
+ * push one machine's runtime state to every user. Git is the authority on what
+ * belongs to the tree, so the walk asks it rather than guessing at names. */
 function walkDirectory(dir) {
   for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
     if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
     const rel = path.join(dir, entry.name)
-    if (entry.isDirectory()) walkDirectory(rel)
-    else if (entry.isFile()) addFile(rel)
+    if (entry.isDirectory()) {
+      if (isGitIgnored(rel)) continue
+      walkDirectory(rel)
+    } else if (entry.isFile()) {
+      if (isGitIgnored(rel)) continue
+      addFile(rel)
+    }
+  }
+}
+
+/** True when git ignores this path. Outside a work tree git cannot answer, so
+ *  the walk falls back to shipping the file: a manifest built from an export
+ *  tarball has no ignore rules to consult and no runtime state to exclude. */
+function isGitIgnored(rel) {
+  try {
+    execFileSync('git', ['check-ignore', '--quiet', '--', rel.replace(/\\/g, '/')], { cwd: root, stdio: 'ignore' })
+    return true
+  } catch (error) {
+    // Exit 1 means "not ignored"; anything else (no git, not a repo) means the
+    // question cannot be answered, and shipping is the safer default.
+    return error?.status === 0
   }
 }
 
@@ -126,12 +159,10 @@ function addFile(rel) {
 }
 
 files.sort((a, b) => a.path.localeCompare(b.path))
-// The current updater accepts 128 files. Older upgraders below 2.7.2 were
-// already unable to read the 93-file 2.7.1 manifest; 2.7.2 shipped the wider
-// reader, so this build keeps the shared 128-file budget instead of the
-// historical 80-file ceiling.
-if (files.length > 128 || files.some(file => file.size > 4 * 1024 * 1024)) {
-  throw new Error('发布内容超出升级器预算：最多 128 个文件，每个最多 4 MiB；先构建兼容资源')
+// The builder and current updater share one bounded file-count authority.
+// Historical readers retain their own cap and require a supported bridge.
+if (files.length > MAX_FILES || files.some(file => file.size > 4 * 1024 * 1024)) {
+  throw new Error(`发布内容超出升级器预算：最多 ${MAX_FILES} 个文件，每个最多 4 MiB；先构建兼容资源`)
 }
 
 let previous
@@ -139,20 +170,7 @@ try { previous = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) } catch { /* 
 let previousIntegrity
 try { previousIntegrity = JSON.parse(fs.readFileSync(integrityPath, 'utf8')) } catch { /* first run */ }
 if (previous?.version !== undefined && !process.argv.includes('--force')) {
-  const rank = value => String(value).split(/[.\-]/).map(part => Number.isNaN(Number(part)) ? part : Number(part))
-  const after = (left, right) => {
-    // Compared segment by segment. The previous version of this test stringified
-    // the two arrays and compared the strings, which read 1.9.0 as newer than
-    // 1.10.0 and would have the release script refuse the day it needs it.
-    for (let index = 0; index < Math.max(left.length, right.length); index++) {
-      const a = left[index] ?? 0
-      const b = right[index] ?? 0
-      if (a === b) continue
-      return typeof a === 'number' && typeof b === 'number' ? a > b : String(a) > String(b)
-    }
-    return false
-  }
-  if (after(rank(previous.version), rank(pkg.version))) {
+  if (compareVersions(previous.version, pkg.version) > 0) {
     console.error(`refusing to downgrade the manifest from ${previous.version} to ${pkg.version} (use --force)`)
     process.exit(1)
   }

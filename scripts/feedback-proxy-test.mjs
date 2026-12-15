@@ -6,7 +6,7 @@
  */
 import http from 'node:http'
 import assert from 'node:assert/strict'
-import { createFeedback, safeVerifyUrl } from '../packages/standalone/feedback.mjs'
+import { baseOf, createFeedback, safeVerifyUrl } from '../packages/standalone/feedback.mjs'
 
 let failures = 0
 const check = async (name, fn) => {
@@ -195,24 +195,9 @@ try {
     } finally { settings = { ...settings, feedbackUrl: previous } }
   })
 
-  await check('默认基址同样保留 /feedback 前缀', async () => {
-    const previous = settings.feedbackUrl
-    received.length = 0
-    settings = { ...settings, feedbackUrl: '' }
-    try {
-      // 默认地址是 https 的远端，这里只验证拼出来的 URL，不真的联网：
-      // 用假 fetch 记录请求地址即可。
-      const seen = []
-      const realFetch = globalThis.fetch
-      globalThis.fetch = async (url) => {
-        seen.push(String(url))
-        throw new Error('offline')
-      }
-      try { await feedback.start() } catch { /* 预期：假 fetch 直接失败 */ }
-      finally { globalThis.fetch = realFetch }
-      assert.ok(seen.length === 1, `expected one attempt, got ${seen.length}`)
-      assert.match(seen[0], /\/feedback\/api\/auth\/start$/, `default base lost its /feedback prefix: ${seen[0]}`)
-    } finally { settings = { ...settings, feedbackUrl: previous } }
+  await check('未配置 feedbackUrl 时回落到新网关上的收集器', () => {
+    assert.equal(baseOf(() => ({ feedbackUrl: '' })), 'https://202.189.51.40/feedback')
+    assert.equal(baseOf(() => ({})), 'https://202.189.51.40/feedback')
   })
 } finally {
   stub.close()

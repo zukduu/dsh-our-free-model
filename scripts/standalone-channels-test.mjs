@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -20,6 +21,11 @@ let checks = 0, failures = 0
 let hold
 let cancelled = false
 let loginReady = true
+let legacyEacWorker = false
+const eacBindings = new Map()
+const bindingHeaders = { 'x-ofm-login-binding': 's256' }
+const matchesVerifier = (link, verifier) => typeof verifier === 'string'
+  && eacBindings.get(link) === createHash('sha256').update(verifier).digest('base64url')
 const check = async (name, body) => {
   checks++
   try { await body(); console.log(`ok   ${name}`) }
@@ -43,11 +49,13 @@ const token = domain => ({
 const upstream = http.createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
-  const pathname = new URL(req.url, 'http://localhost').pathname
+  const url = new URL(req.url, 'http://localhost')
+  const { pathname } = url
+  const link = url.searchParams.get('link')
   const raw = Buffer.concat(chunks).toString()
   const body = raw ? req.headers['content-type']?.includes('application/x-www-form-urlencoded')
     ? Object.fromEntries(new URLSearchParams(raw)) : JSON.parse(raw) : {}
-  requests.push({ pathname, body, headers: req.headers })
+  requests.push({ pathname, link, body, headers: req.headers })
   const signed = typeof req.headers['x-ofm-signature'] === 'string'
   if (signed) {
     const expected = signSealedRequest(openSeal().signingSecret, { method: req.method, path: pathname.replace(/^\/remote/, ''), body: raw }, Number(req.headers['x-ofm-timestamp']))
@@ -56,10 +64,24 @@ const upstream = http.createServer(async (req, res) => {
   if (pathname.endsWith('/auth/status')) {
     json(res, { configured: true, required: true, authorized: req.headers['x-ofm-user'] === 'fixture-eac-user', starred: true, login: 'fixture-github', repo: 'Ebony-Vinyl/dsh-our-free-model' })
   } else if (pathname.endsWith('/auth/github/start')) {
-    res.writeHead(302, { location: 'https://github.com/login/oauth/authorize' }); res.end()
+    if (legacyEacWorker) return json(res, { error: 'bad link code' }, 400)
+    const challenge = req.headers['x-ofm-login-challenge']
+    if (!/^s256\.[A-Za-z0-9_-]{32}$/.test(link ?? '') || !/^[A-Za-z0-9_-]{43}$/.test(challenge ?? '')) {
+      return json(res, { error: 'invalid bound registration' }, 400)
+    }
+    eacBindings.set(link, challenge)
+    res.writeHead(302, { location: 'https://github.com/login/oauth/authorize', ...bindingHeaders }); res.end()
   } else if (pathname.endsWith('/auth/poll')) {
+    if (!matchesVerifier(link, req.headers['x-ofm-login-verifier'])) return json(res, { error: 'login verifier required' }, 403)
+    res.setHeader('x-ofm-login-binding', bindingHeaders['x-ofm-login-binding'])
     json(res, { status: 'ok', token: 'fixture-eac-user', login: 'fixture-github', avatar: '', ackRequired: true })
-  } else if (pathname.endsWith('/auth/logout') || pathname.endsWith('/auth/ack')) {
+  } else if (pathname.endsWith('/auth/ack')) {
+    if (req.headers['x-ofm-user'] !== 'fixture-eac-user' || !matchesVerifier(link, req.headers['x-ofm-login-verifier'])) {
+      return json(res, { error: 'invalid delivery confirmation' }, 401)
+    }
+    eacBindings.delete(link)
+    json(res, { ok: true })
+  } else if (pathname.endsWith('/auth/logout')) {
     json(res, { ok: true })
   } else if (pathname.endsWith('/pool')) {
     json(res, { ok: true, inflight: 3, pool: 100, active24h: 5, poolSource: 'configured' })
@@ -80,6 +102,12 @@ const upstream = http.createServer(async (req, res) => {
     json(res, {})
   } else if (pathname.endsWith('/points/records')) {
     json(res, { code: '000000', data: { balance: 500, dailyBalance: 0, availableBalance: 500 } })
+  } else if (pathname === '/kilo/models') {
+    json(res, { data: [
+      { id: 'loomy/fixture-free', isFree: true },
+      { id: 'loomy/fixture:free', isFree: true },
+      { id: 'cohere/north-mini-code:free', isFree: true },
+    ] })
   } else if (pathname.endsWith('/models')) {
     if (signed) json(res, { data: [{ id: 'fixture-eac-model' }] })
     else if (req.headers['x-ofm-fixture-host'] === 'api.cline.bot') json(res, { data: [{ id: 'cline-free/mimo-v2.6-flash' }] })
@@ -114,7 +142,7 @@ await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
 const fixture = `http://127.0.0.1:${upstream.address().port}`
 process.env.OFM_TEST_UPSTREAM = fixture
 process.env.OUR_FREE_MODEL_BASE = fixture
-process.env.OUR_FREE_MODEL_KILO_BASE = fixture
+process.env.OUR_FREE_MODEL_KILO_BASE = fixture + '/kilo'
 process.env.DSH_HOME = dshHome
 fs.mkdirSync(path.join(dshHome, 'our-free-model'), { recursive: true })
 fs.writeFileSync(path.join(dshHome, 'our-free-model', 'eac-user.json'), JSON.stringify({ token: 'dsh-sentinel', login: 'dsh-user' }))
@@ -133,8 +161,12 @@ const activeAccounts = ['cline', 'loomy'].map(provider => ({
   id: `${provider}-fixture`, provider, nickname: '本机替身账号', enabled: true, refreshable: false,
   createdAt: Date.now(), expiresAt: Date.now() + 86400000, credentialRef: `${provider.toUpperCase()}_ACCOUNT_FIXTURE`,
 }))
+const reauthAccounts = ['a', 'b'].map(id => ({
+  id: `trae-${id}`, provider: 'trae', nickname: `TRAE ${id}`, enabled: true, refreshable: false,
+  createdAt: Date.now(), credentialRef: `TRAE_ACCOUNT_${id.toUpperCase()}`,
+}))
 fs.writeFileSync(path.join(dataDir, 'channel-pack', 'state.json'), JSON.stringify({
-  accounts: [...unsupportedAccounts, ...activeAccounts], disabledModels: {},
+  accounts: [...unsupportedAccounts, ...activeAccounts, ...reauthAccounts], disabledModels: {},
 }))
 const unsupportedCredentials = Object.fromEntries(unsupportedAccounts.map(account => [account.credentialRef,
   JSON.stringify(token(account.provider === 'unsupported-alpha' ? 'unsupported.invalid' : 'unsupported-beta.invalid'))]))
@@ -142,6 +174,10 @@ const seed = createCredentials(dataDir)
 for (const [ref, value] of Object.entries(unsupportedCredentials)) await seed.set(ref, value)
 await seed.set('CLINE_ACCOUNT_FIXTURE', JSON.stringify({ access_token: 'workos:fixture-cline', expire_time: Date.now() + 86400000, account_id: 'fixture-user' }))
 await seed.set('LOOMY_ACCOUNT_FIXTURE', JSON.stringify({ access_token: 'fixture-loomy', userid: 'fixture-user', phone: '13000000000', expires_at: String(Date.now() + 86400000) }))
+for (const account of reauthAccounts) await seed.set(account.credentialRef, JSON.stringify({
+  access_token: `fixture-${account.id}`, refresh_token: 'fixture-trae-refresh', uid: account.id, machine_id: 'fixture', device_id: 'fixture',
+  expires_at: String(Date.now() + 86400000),
+}))
 seed.dispose()
 const assertUnsupportedDataPreserved = () => {
   const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'channel-pack/state.json'), 'utf8'))
@@ -167,6 +203,12 @@ const rpc = async (method, payload = {}) => {
   return value.value
 }
 try {
+  await check('独立版错误保留 status 与 Retry-After 结构', async () => {
+    const { LlmError } = await import('../packages/standalone/channels/contracts.mjs')
+    const error = new LlmError('fixture', 'RATE_LIMIT', { status: 429, providerRetryAfterMs: 2_000 })
+    assert.equal(error.failure?.status, 429)
+    assert.equal(error.failure?.providerRetryAfterMs, 2_000)
+  })
   await check('独立业务产物的 Chat / Responses 保留工具调用关联与结果', async () => {
     const { toGenerateOptions, toResponsesGenerateOptions } = await import('../packages/standalone/channels/business.mjs')
     const signal = new AbortController().signal
@@ -210,6 +252,238 @@ try {
     assert.equal(fs.existsSync(path.join(dshHome, 'channel-pack')), false)
     assert.equal((await api('/api/management/eac/status')).value.local, false)
   })
+  await check('TRAE Max 使用独立渠道数据目录，设置立即可读', async () => {
+    const file = path.join(dataDir, 'channel-pack/trae-max-context.json')
+    const hostFile = path.join(dshHome, 'channel-pack/trae-max-context.json')
+    const provider = { provider: 'trae' }
+    const get = () => rpc('model.getMaxContext', provider)
+    const set = on => rpc('model.setMaxContext', { ...provider, on })
+    assert.deepEqual(await get(), { on: false, overriddenByEnv: false })
+    assert.equal(fs.existsSync(file), false)
+    assert.deepEqual(await set(true), { on: true, overriddenByEnv: false })
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { on: true })
+    assert.equal(fs.existsSync(hostFile), false)
+    assert.deepEqual(await get(), { on: true, overriddenByEnv: false })
+    assert.deepEqual(await set(false), { on: false, overriddenByEnv: false })
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { on: false })
+  })
+  await check('OAuth 全部失效公开 needsReauth 且退出路由，部分可用恢复路由 (#716)', async () => {
+    const read = async () => {
+      await service.channels.refresh()
+      return (await api('/api/management/summary')).value
+    }
+    let summary = await read()
+    const traeRows = summary.catalog.filter(row => row.channel === 'trae')
+    assert.ok(traeRows.length > 0)
+    assert.ok(traeRows.every(row => row.needsReauth === true && row.routable === false))
+    assert.equal(summary.channels.providers.trae.needsReauth, true)
+    assert.equal(summary.channels.accounts.filter(row => row.provider === 'trae').length, 2)
+    assert.ok(summary.channels.accounts.every(row => JSON.stringify(Object.keys(row).sort()) === JSON.stringify(['enabled', 'id', 'needsReauth', 'provider'])))
+    for (const provider of ['cline', 'loomy']) {
+      assert.equal(summary.channels.accounts.find(row => row.provider === provider).needsReauth, false)
+      assert.ok(summary.catalog.some(row => row.channel === provider && row.routable && !row.needsReauth))
+    }
+    assert.equal((await api('/v1/models')).value.data.some(row => row.owned_by === 'trae'), false)
+    await rpc('account.update', { accountId: 'trae-b', patch: { refreshable: true } })
+    summary = await read()
+    assert.equal(summary.channels.providers.trae.needsReauth, false)
+    assert.ok(summary.catalog.some(row => row.channel === 'trae' && !row.needsReauth && row.routable))
+    assert.ok((await api('/v1/models')).value.data.some(row => row.owned_by === 'trae'))
+    await rpc('account.update', { accountId: 'trae-b', patch: { refreshable: false } })
+    await service.channels.refresh()
+  })
+  await check('routing save reaches the real channel worker, with exact tool constraints and one accounting owner', async () => {
+    const login = await fetch(service.url + '/api/management/session', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: JSON.parse(fs.readFileSync(service.keyFile, 'utf8')).managementKey }),
+    })
+    assert.equal(login.status, 200)
+    const cookie = login.headers.get('set-cookie').split(';')[0]
+    const manage = (suffix, body) => api('/api/management' + suffix, body, { cookie })
+    const member = 'account:cline/cline-free/mimo-v2.6-flash'
+    const before = (await manage('/routing')).value
+    assert.ok(before.models.some(row => row.id === member))
+    const saved = await manage('/routing/save', { combo: {
+      name: 'Account worker fixture', models: [member], strategy: 'fallback', stickyLimit: 1, enabled: true,
+    } })
+    assert.equal(saved.response.status, 200)
+    const id = saved.value.combos.find(row => row.name === 'Account worker fixture').id
+    const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }]
+    const invoke = tool_choice => api('/v1/chat/completions', {
+      model: id, messages: [{ role: 'user', content: 'worker routing fixture' }], tools, tool_choice,
+    })
+    try {
+      const first = requests.length
+      const automatic = await invoke('auto')
+      assert.equal(automatic.response.status, 200)
+      assert.equal(automatic.value.choices[0].message.tool_calls[0].function.name, 'lookup')
+      const outgoing = requests.slice(first).filter(row => row.pathname.endsWith('/chat/completions'))
+      assert.equal(outgoing.length, 1)
+      assert.equal(outgoing[0].body.model, 'cline-free/mimo-v2.6-flash')
+      const noTools = await invoke('none')
+      assert.equal(noTools.response.status, 200)
+      assert.equal(noTools.value.choices[0].message.content, 'account-ok')
+      assert.equal(noTools.value.choices[0].message.tool_calls, undefined)
+      assert.equal(requests.at(-1).body.tools, undefined)
+      for (const choice of ['required', { type: 'function', function: { name: 'lookup' } }]) {
+        const count = requests.length
+        const rejected = await invoke(choice)
+        assert.equal(rejected.response.status, 400)
+        assert.match(JSON.stringify(rejected.value), /tool_choice/)
+        assert.equal(requests.length, count, 'unsupported constraints must fail before upstream dispatch')
+      }
+    } finally {
+      assert.equal((await manage('/routing/remove', { id })).response.status, 200)
+    }
+  })
+  await check('management tests the account model under both ids and reports its measured availability', async () => {
+    const model = 'cline/cline-free/mimo-v2.6-flash'
+    const qualified = 'account:' + model
+    const listed = (await api('/v1/models')).value.data.find(row => row.id === model)
+    const defaultEffort = listed.reasoning.default
+    const otherEffort = listed.reasoning.efforts.find(level => level.id !== defaultEffort).id
+    const dispatched = () => requests.filter(row => row.pathname.endsWith('/chat/completions')
+      && row.body.model === 'cline-free/mimo-v2.6-flash')
+
+    const before = dispatched().length
+    const denied = await api('/api/management/models/test', { model }, { authorization: '' })
+    assert.equal(denied.response.status, 401)
+    assert.equal(dispatched().length, before)
+
+    for (const [id, effort, expected] of [[model, undefined, defaultEffort], [qualified, otherEffort, otherEffort]]) {
+      const tested = await api('/api/management/models/test', { model: id, effort })
+      assert.equal(tested.response.status, 200, JSON.stringify(tested.value))
+      assert.equal(tested.value.ok, true)
+      assert.equal(tested.value.model, qualified)
+      assert.equal(tested.value.effort, expected)
+      assert.equal(dispatched().at(-1).body.reasoning_effort, expected)
+    }
+    assert.equal(dispatched().length, before + 2)
+    const summary = (await api('/api/management/summary')).value
+    const measured = summary.catalog.find(row => row.id === model)
+    assert.equal(measured.testModelId, qualified)
+    assert.equal(measured.availability, 'available')
+    assert.equal(measured.availabilitySource, 'manual')
+  })
+  await check('账号渠道与 Kilo 共用完整 ID 时精确匹配，并在账号离场后重算资格', async () => {
+    const shared = 'loomy/fixture-free'
+    const sibling = 'loomy/fixture:free'
+    let loomyAccount
+    const view = async () => {
+      const summary = (await api('/api/management/summary')).value
+      const watched = [shared, sibling]
+      return {
+        summary,
+        rows: summary.catalog.filter(row => watched.includes(row.id)),
+        publicIds: (await api('/v1/models')).value.data.map(row => row.id).filter(id => watched.includes(id)),
+      }
+    }
+    try {
+      await api('/api/management/settings', { hiddenModelIds: [] })
+      await api('/api/management/models/refresh', { probe: false })
+      loomyAccount = (await rpc('account.list', { provider: 'loomy' })).accounts[0]
+      assert.ok(loomyAccount, 'the Loomy account fixture is present')
+
+      const before = await view()
+      assert.deepEqual(before.rows.filter(row => row.id === shared).map(row => row.channel).sort(), ['kilo', 'loomy'])
+      const accountRowBefore = before.rows.find(row => row.id === shared && row.channel === 'loomy')
+      const kiloRowBefore = before.rows.find(row => row.id === shared && row.channel === 'kilo')
+      assert.equal(accountRowBefore.testModelId, 'account:' + shared)
+      assert.equal(kiloRowBefore.testModelId, undefined)
+      const tested = await api('/api/management/models/test', { model: accountRowBefore.testModelId })
+      assert.equal(tested.response.status, 200, JSON.stringify(tested.value))
+      assert.equal(tested.value.ok, true)
+      assert.equal(tested.value.effort, 'high')
+      const afterTest = (await view()).rows.filter(row => row.id === shared)
+      assert.equal(afterTest.find(row => row.channel === 'loomy').availabilitySource, 'manual')
+      assert.notEqual(afterTest.find(row => row.channel === 'kilo').availabilitySource, 'manual')
+      assert.equal(before.rows.find(row => row.id === sibling)?.channel, 'kilo')
+      assert.ok(before.rows.every(row => row.hiddenByUser === false && row.hiddenIds.join() === ''))
+      assert.equal(before.publicIds.filter(id => id === shared).length, 2)
+      assert.ok(before.publicIds.includes(sibling))
+
+      assert.equal((await api('/api/management/settings', { hiddenModelIds: [sibling] })).response.status, 200)
+      const hideSibling = await view()
+      assert.equal(hideSibling.rows.find(row => row.id === sibling)?.hiddenByUser, true)
+      assert.deepEqual(hideSibling.rows.find(row => row.id === sibling)?.hiddenIds, [sibling])
+      for (const row of hideSibling.rows.filter(row => row.id === shared)) {
+        assert.equal(row.hiddenByUser, false, 'saving the distinct Kilo alias must not hide either shared row')
+        assert.deepEqual(row.hiddenIds, [])
+      }
+      assert.equal(hideSibling.publicIds.filter(id => id === shared).length, 2)
+      assert.equal(hideSibling.publicIds.includes(sibling), false)
+
+      assert.equal((await api('/api/management/settings', { hiddenModelIds: [shared] })).response.status, 200)
+      const hideShared = await view()
+      for (const row of hideShared.rows.filter(row => row.id === shared)) {
+        assert.equal(row.hiddenByUser, true)
+        assert.deepEqual(row.hiddenIds, [shared])
+      }
+      assert.equal(hideShared.rows.find(row => row.id === sibling)?.hiddenByUser, false)
+      assert.deepEqual(hideShared.rows.find(row => row.id === sibling)?.hiddenIds, [])
+      assert.equal(hideShared.publicIds.includes(shared), false)
+      assert.deepEqual(hideShared.publicIds, [sibling])
+
+      await rpc('provider.setEnabled', { provider: 'loomy', enabled: false })
+      await api('/api/management/models/refresh', { probe: false })
+      const accountGone = await view()
+      assert.equal(accountGone.rows.some(row => row.channel === 'loomy'), false)
+      assert.deepEqual(accountGone.rows.map(row => [row.id, row.hiddenByUser, row.hiddenIds]), [
+        [shared, true, [shared]], [sibling, true, [shared]],
+      ])
+      assert.deepEqual(accountGone.publicIds, [], 'without the account duplicate the shared id regains family matching')
+
+      await rpc('provider.setEnabled', { provider: 'loomy', enabled: true })
+      await api('/api/management/models/refresh', { probe: false })
+      const accountBack = await view()
+      assert.equal(accountBack.rows.filter(row => row.id === shared).length, 2)
+      assert.ok(accountBack.rows.filter(row => row.id === shared).every(row => row.hiddenByUser && row.hiddenIds.join() === shared))
+      assert.deepEqual([
+        accountBack.rows.find(row => row.id === sibling)?.hiddenByUser,
+        accountBack.rows.find(row => row.id === sibling)?.hiddenIds,
+      ], [false, []])
+      assert.deepEqual(accountBack.publicIds, [sibling])
+
+      await api('/api/management/settings', { hiddenModelIds: [], hideFreeModels: true, hideEacModels: false })
+      const groupOnly = await view()
+      const sharedRows = groupOnly.rows.filter(row => row.id === shared)
+      const accountRow = sharedRows.find(row => row.channel === 'loomy')
+      const kiloRow = sharedRows.find(row => row.channel === 'kilo')
+      assert.deepEqual([kiloRow.hiddenByGroup, kiloRow.hiddenByUser, kiloRow.hiddenIds, kiloRow.routable],
+        [true, false, [], false], 'group hiding is reported separately from exact-id hiding')
+      assert.deepEqual([accountRow.hiddenByGroup, accountRow.hiddenByUser, accountRow.hiddenIds, accountRow.routable],
+        [false, false, [], true])
+      assert.deepEqual(groupOnly.publicIds, [shared], 'a public account row must not re-advertise its group-hidden Kilo duplicate')
+    } finally {
+      await api('/api/management/settings', { hiddenModelIds: [], hideFreeModels: false, hideEacModels: false })
+      if (loomyAccount) await rpc('provider.setEnabled', { provider: 'loomy', enabled: true })
+      await api('/api/management/models/refresh', { probe: false })
+    }
+  })
+  await check('独立版重算只屏蔽账号行占用的 ID，保留核心去重前 Cohere 冲突', async () => {
+    const shared = 'cohere/north-mini-code:free'
+    const login = await fetch(service.url + '/api/management/session', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: JSON.parse(fs.readFileSync(service.keyFile, 'utf8')).managementKey }),
+    })
+    assert.equal(login.status, 200)
+    const cookie = login.headers.get('set-cookie').split(';')[0]
+    const management = (suffix, body) => api('/api/management' + suffix, body, { cookie })
+    try {
+      assert.equal((await management('/providers/save', {
+        providerId: 'cohere', enabled: true, apiKey: 'local-fixture-only',
+        baseUrl: fixture + '/provider/v1', models: ['north-mini-code:free'],
+      })).response.status, 200)
+      await api('/api/management/models/refresh', { probe: false })
+      const state = service.runtime.state()
+      assert.equal(state.visibility.familyKeysById.has(shared), false,
+        'the service must preserve the core pre-dedupe aggregate/Kilo collision')
+      assert.deepEqual(state.catalog.filter(row => row.id === shared).map(row => row.channel), ['kilo'])
+    } finally {
+      await management('/providers/remove', { providerId: 'cohere' })
+      await api('/api/management/models/refresh', { probe: false })
+    }
+  })
   await check('未知渠道保留历史账号与凭据，但不注册、不列模型、不允许旧 RPC 或网关请求', async () => {
     assertUnsupportedDataPreserved()
     const models = (await api('/v1/models')).value.data
@@ -250,6 +524,7 @@ try {
     assert.equal((await api('/api/management/channels/rpc', { method: 'gateway.getEnabled', payload: {} })).value.value.apiKey.value, key)
   })
   await check('真实 Cline / Loomy 适配器非流式、SSE、Responses、工具及用量链路', async () => {
+    const before = (await api('/api/management/stats')).value
     const body = { model: 'cline/cline-free/mimo-v2.6-flash', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }] }
     const reply = await api('/v1/chat/completions', body)
     assert.equal(reply.response.status, 200)
@@ -263,8 +538,8 @@ try {
     assert.equal(responses.response.status, 200, JSON.stringify(responses.value))
     assert.ok(JSON.stringify(responses.value).includes('call_fixture'))
     const stats = (await api('/api/management/stats')).value
-    assert.equal(stats.turns, 3)
-    assert.equal(stats.grand.input, 33)
+    assert.equal(stats.turns - before.turns, 3)
+    assert.equal(stats.grand.input - before.grand.input, 33)
     const ledger = await rpc('usage.tokenLedger', {})
     assert.ok(JSON.stringify(ledger).includes('cline-free/mimo-v2.6-flash'))
     assert.ok(JSON.stringify(ledger).includes('fixture-free'))
@@ -371,14 +646,31 @@ try {
     assert.equal(Object.keys(restored.disabledModels.cline ?? {}).length, 0)
     assert.equal((await rpc('credits.permanentLock', { provider: 'loomy' })).locked, true)
   })
-  await check('EAC 原 GitHub 登录、签名、用户 token、清单及退出链路可用', async () => {
+  await check('EAC 旧网关明确拒绝新版登录，升级后原登录、签名、清单及退出链路可用', async () => {
+    legacyEacWorker = true
+    try {
+      const old = await api('/api/management/eac/login/start', {})
+      assert.equal(old.response.status, 502)
+      assert.deepEqual(old.value, { error: 'binding-unavailable' })
+      assert.equal(eacBindings.size, 0)
+      assert.equal(fs.existsSync(path.join(dataDir, 'eac-user.json')), false)
+    } finally {
+      legacyEacWorker = false
+    }
+    const before = requests.length
     const start = await api('/api/management/eac/login/start', {})
     assert.equal(start.response.status, 200)
-    assert.match(start.value.link, /^[\w-]{32}$/)
+    assert.match(start.value.link, /^s256_[A-Za-z0-9_-]{32}$/)
     assert.equal(start.value.opened, false)
     const poll = await api(`/api/management/eac/login/poll?link=${start.value.link}`)
+    assert.equal(poll.response.status, 200)
     assert.equal(poll.value.status, 'ok')
     assert.equal(JSON.stringify(poll.value).includes('fixture-eac-user'), false)
+    const wireLink = new URL(start.value.url).searchParams.get('link')
+    assert.equal(wireLink, 's256.' + start.value.link.slice(5))
+    const login = requests.slice(before).filter(row => row.link === wireLink)
+    assert.deepEqual(login.map(row => row.pathname.split('/').at(-1)), ['start', 'poll', 'ack'])
+    assert.equal(eacBindings.has(wireLink), false, '匹配 verifier 和 token 的 ACK 必须消费交付')
     await service.runtime.refreshCatalog()
     assert.ok(service.runtime.catalog.some(row => row.channel === 'eac'))
     const model = service.runtime.catalog.find(row => row.channel === 'eac').id
@@ -492,6 +784,33 @@ try {
     assert.equal((await starting).error, 'cancelled')
     assert.equal(stored, true)
     assert.equal(fs.existsSync(path.join(dir, 'eac-user.json')), false)
+  })
+  await check('EAC 浏览器首跳走 http，独立端自己登记仍走 https（#965）', async () => {
+    const dir = path.join(scratch, 'browser-scheme')
+    fs.mkdirSync(dir)
+    const seen = []
+    let opened = null
+    const eac = createStandaloneEac({
+      dataDir: dir, credentialOf: () => ({ mode: 'worker', base: 'https://202.189.51.40/eac/v1', signingSecret: 's'.repeat(32) }),
+      fetch: async (url, { headers, redirect }) => {
+        assert.equal(redirect, 'manual')
+        assert.match(headers['x-ofm-login-challenge'], /^[A-Za-z0-9_-]{43}$/)
+        seen.push(url)
+        return new Response(null, { status: 302, headers: bindingHeaders })
+      },
+      openExternal: async url => { opened = url; return true },
+    })
+    const started = await eac.start()
+    // The browser never holds the gateway's private CA, so the URL it opens
+    // must be http even though the seal only ever stores an https base; the
+    // product's own registration hop keeps https and the embedded root.
+    assert.match(opened, /^http:\/\//, '系统浏览器拿到 http 首跳')
+    assert.match(seen[0], /^https:\/\//, '独立端自己登记仍走 https')
+    assert.equal(new URL(opened).host, new URL(seen[0]).host, '两跳指向同一网关')
+    assert.equal(new URL(opened).pathname, new URL(seen[0]).pathname, '且同一路径')
+    assert.equal(new URL(opened).searchParams.get('link'), new URL(seen[0]).searchParams.get('link'), '浏览器使用登记过的同一会话')
+    assert.equal(started.url, opened)
+    eac.dispose()
   })
 } finally {
   await service?.close()

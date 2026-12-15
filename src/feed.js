@@ -25,8 +25,13 @@
  * @module src/feed.js
  */
 
+import { discardResponseBody } from './response-body.js'
 import fs from 'node:fs'
+import https from 'node:https'
+import net from 'node:net'
 import path from 'node:path'
+import tls from 'node:tls'
+import { loadEacRootCa } from './eac.js'
 
 const REPO = 'Ebony-Vinyl/dsh-our-free-model'
 
@@ -71,6 +76,30 @@ export const LEVELS = new Set(['info', 'update', 'warn', 'urgent'])
 const MAX_FEED_BYTES = 512 * 1024
 const MAX_HTML_BYTES = 96 * 1024
 const MAX_ITEMS = 100
+
+/**
+ * How long a cached copy may still raise an `urgent` interruption.
+ *
+ * The cache is a *snapshot of a document*, and a snapshot cannot learn what the
+ * document says later. Withdrawing an announcement is the case that exposes it:
+ * the owner adds `expiresAt` to the published file, but every install that
+ * already cached the item holds a copy with no `expiresAt` field at all — so
+ * `parseItem` sees nothing to expire, `view()` has nothing to filter on, and the
+ * full-screen modal keeps opening on every settings visit until a poll finally
+ * succeeds. On a network where the feed sources are unreachable that is
+ * forever, and a retraction that cannot be delivered is worse than no
+ * retraction.
+ *
+ * So the permission to interrupt is time-bounded at the consumer instead of
+ * being taken on trust from a possibly-stale snapshot: an `urgent` item only
+ * opens the modal while the copy carrying it is younger than this window. Two
+ * hours is four default poll intervals (the default period is 30 minutes), so a
+ * couple of missed polls still deliver a fresh announcement, while a retracted
+ * one stops interrupting within two hours. Non-urgent items are unaffected — a
+ * stale roster entry is a stale line in a list, not an interruption.
+ */
+const URGENT_TRUST_MS = 2 * 60 * 60_000
+
 
 /**
  * Validate one raw feed document into the shape the rest of the plugin consumes.
@@ -166,7 +195,11 @@ export async function fetchFeed(sources, { timeoutMs = 15000, fetchImpl = fetch 
         headers: { accept: 'application/json' },
         signal: AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
       })
-      if (!response.ok) { failures.push(`${source} -> HTTP ${response.status}`); continue }
+      if (!response.ok) {
+        discardResponseBody(response)
+        failures.push(`${source} -> HTTP ${response.status}`)
+        continue
+      }
       const text = await response.text()
       if (text.length > MAX_FEED_BYTES) { failures.push(`${source} -> feed too large`); continue }
       const feed = parseFeed(JSON.parse(text))
@@ -240,9 +273,13 @@ export class AnnouncementFeed {  /**
     let parsed = null
     try { parsed = new URL(expanded) } catch { parsed = null }
     // URL.hostname keeps brackets on IPv6 (`[::1]`); everything loopback never
-    // leaves the machine, so plain http stays acceptable there.
+    // leaves the machine, so plain http stays acceptable there. `127.` is only a
+    // loopback prefix when the whole name is an IPv4 address: a hostname such as
+    // `127.0.0.1.evil.example` resolves wherever its owner points it, and the
+    // plaintext exception would carry the override there.
     const host = (parsed?.hostname ?? '').toLowerCase()
-    const loopback = host === 'localhost' || host === '[::1]' || host === '::1' || host.startsWith('127.')
+    const loopback = host === 'localhost' || host === '[::1]' || host === '::1'
+      || (net.isIP(host) === 4 && host.startsWith('127.'))
     const acceptable = parsed !== null && parsed.username === '' && parsed.password === ''
       && (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && loopback))
     if (!acceptable) {
@@ -308,9 +345,18 @@ export class AnnouncementFeed {  /**
     // the next poll happens to succeed (parseItem only filters on ingest, and
     // an unreachable feed source means no next poll for a long time).
     const now = Date.now()
+    // A stale snapshot keeps its place in the list but loses the right to
+    // interrupt: see URGENT_TRUST_MS. `muted` is what the client checks before
+    // opening the modal, so a retraction reaches installs that cached the item
+    // before the retraction existed.
+    const stale = this.cache.at === 0 || now - this.cache.at > URGENT_TRUST_MS
     const items = this.cache.announcements
       .filter(item => item.expiresAt === undefined || item.expiresAt > now)
-      .map(item => ({ ...item, acked: acked.has(item.id) }))
+      .map(item => ({
+        ...item,
+        acked: acked.has(item.id),
+        ...(stale && item.level === 'urgent' ? { muted: true } : {}),
+      }))
     return {
       items,
       unread: items.filter(item => !item.acked).length,
@@ -337,10 +383,70 @@ export class AnnouncementFeed {  /**
 // but that one is bound to the paid EAC gateway and validates a star; a change
 // made for feedback must never be able to break the paid lane.
 
-const FEEDBACK_DEFAULT_BASE = 'https://ourfreemodel.beichenapi.com/feedback'
+// The collector now runs on the replacement gateway host. An explicit
+// `settings.feedbackUrl` still wins (self-hosted collectors keep working); the
+// default is this host because it is the one every paid-lane user can already
+// reach, and it is the only one whose certificate this plugin can validate.
+const FEEDBACK_DEFAULT_BASE = 'https://202.189.51.40/feedback'
 const FEEDBACK_MAX_TITLE = 120
 const FEEDBACK_MAX_DETAIL = 8000
 const FEEDBACK_KINDS = new Set(['bug', 'wish'])
+
+// The default collector shares the EAC gateway's private Caddy root and is an
+// IP literal, so there is no public chain to validate. Pin the embedded root
+// for this host only; a self-hosted collector keeps the public trust store.
+const FEEDBACK_PINNED_HOST = new URL(FEEDBACK_DEFAULT_BASE).hostname
+let feedbackPinnedTrust
+
+function feedbackTrustList() {
+  feedbackPinnedTrust ??= [...tls.rootCertificates, loadEacRootCa()]
+  return feedbackPinnedTrust
+}
+
+/** A fetch-shaped request over `node:https`, so a pinned `ca` can be passed. */
+function feedbackPinnedRequest(target, init) {
+  return new Promise((resolve, reject) => {
+    const body = init.body === undefined ? undefined : String(init.body)
+    const request = https.request({
+      hostname: target.hostname,
+      port: target.port || 443,
+      path: `${target.pathname}${target.search}`,
+      method: init.method ?? 'GET',
+      ca: feedbackTrustList(),
+      headers: {
+        ...(init.headers ?? {}),
+        ...(body === undefined ? {} : { 'content-length': Buffer.byteLength(body) }),
+      },
+      signal: init.signal,
+    }, response => {
+      const chunks = []
+      response.on('data', chunk => chunks.push(Buffer.from(chunk)))
+      response.on('error', reject)
+      response.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve({
+          ok: response.statusCode >= 200 && response.statusCode < 300,
+          status: response.statusCode,
+          text: async () => text,
+          json: async () => JSON.parse(text),
+        })
+      })
+    })
+    request.on('error', reject)
+    if (body !== undefined) request.write(body)
+    request.end()
+  })
+}
+
+/**
+ * The default transport for collector calls. Only the pinned host leaves the
+ * global fetch; every other URL is whatever the caller's fetch would have done.
+ */
+function feedbackFetch(url, init = {}) {
+  let target
+  try { target = new URL(url) } catch { return fetch(url, init) }
+  return target.hostname === FEEDBACK_PINNED_HOST ? feedbackPinnedRequest(target, init) : fetch(url, init)
+}
 
 const feedbackFail = (statusCode, message) => Object.assign(new Error(message), { statusCode })
 
@@ -359,6 +465,7 @@ const feedbackFail = (statusCode, message) => Object.assign(new Error(message), 
 export function feedbackBaseOf(settings) {
   const raw = typeof settings()?.feedbackUrl === 'string' ? settings().feedbackUrl.trim() : ''
   const value = raw || FEEDBACK_DEFAULT_BASE
+  if (value === '') throw feedbackFail(503, '反馈服务已关闭；如需自建收集器，请在设置中填写 feedbackUrl')
   let parsed
   try { parsed = new URL(value) } catch { throw feedbackFail(400, '反馈服务器地址无效') }
   const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)
@@ -403,7 +510,7 @@ export function safeVerifyUrl(value) {
   return parsed.href
 }
 
-async function feedbackCall(url, init = {}, fetchImpl = fetch) {
+async function feedbackCall(url, init = {}, fetchImpl = feedbackFetch) {
   let response
   try {
     response = await fetchImpl(url, {
@@ -441,7 +548,7 @@ async function feedbackCall(url, init = {}, fetchImpl = fetch) {
  * @param {(patch: object) => void} deps.persist - merge into the settings store
  * @param {typeof fetch} [deps.fetch] - injection point for the test suites
  */
-export function createFeedback({ settings, persist, fetch: fetchImpl = fetch }) {
+export function createFeedback({ settings, persist, fetch: fetchImpl = feedbackFetch }) {
   const call = (url, init) => feedbackCall(url, init, fetchImpl)
   const token = () => {
     const value = settings()?.feedbackAuth

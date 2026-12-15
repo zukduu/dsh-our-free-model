@@ -38,9 +38,10 @@ import { baseModelId, FINGERPRINT_TOOLS } from './upstream.js'
 import { flattenResponsesTools, restoreResponsesToolName } from './messages.js'
 import { anthropicFrames, anthropicMessage, countTokens, foldAnthropicOutcome, fromAnthropicRequest } from './anthropic.js'
 import { toMessagesResponse, tryOptimizations } from './local-optimize.js'
-import { carryFailure, forwardFailure } from './failure.js'
-import { deferStreamResponse } from './deferred-response.js'
+import { carryFailure, classifyFailure, forwardFailure, STAR_REQUIRED_MESSAGE } from './http.js'
+import { writeSpeech } from './audio-http.js'
 import { geminiEndpoint, geminiError, geminiRoute } from './gemini.js'
+import { parseRetryAfterMs } from './accounts/core/upstream-signals.js'
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 const REQUEST_ID_HEADER = 'x-ofm-request-id'
@@ -111,6 +112,19 @@ export function keyMatches(presented, expected) {
   return crypto.timingSafeEqual(a, b)
 }
 
+/**
+ * Whether a relay may accept this caller.
+ *
+ * An unset key is not a key: `keyMatches('', '')` is `true` — the digest of
+ * nothing equals the digest of nothing — so a relay whose key was never
+ * generated (or was cleared by a hand edit) would accept a caller that presents
+ * no credential at all. Both doors into this process consult this one rule.
+ */
+export function lanKeyAccepted(presented, expected) {
+  if (typeof expected !== 'string' || expected === '') return false
+  return keyMatches(presented, expected)
+}
+
 function bearerOf(req) {
   const header = String(req.headers.authorization ?? '')
   if (header.toLowerCase().startsWith('bearer ')) return header.slice(7).trim()
@@ -153,6 +167,104 @@ function json(res, status, payload) {
   res.end(body)
 }
 
+const c10Errors = {
+  invalid_api_key: [401, 'Missing or invalid API key.'],
+  management_unauthenticated: [401, 'Sign in to the management page.'],
+  management_forbidden: [403, 'A same-origin privileged management session is required.'],
+  star_required: [403, STAR_REQUIRED_MESSAGE],
+  forward_disabled: [503, 'Inference is switched off.'],
+  capability_disabled: [503, 'This capability is switched off.'],
+  model_not_found: [404, 'The selected model is unavailable for this capability.'],
+  invalid_request: [400, 'The request has an invalid field or body.'],
+  invalid_local_address: [400, 'The local runner address is invalid.'],
+  request_too_large: [413, 'The request exceeds its size limit.'],
+  request_timeout: [408, 'The request upload timed out.'],
+  unsupported_media_type: [415, 'This endpoint does not support the request media type.'],
+  unsupported_audio_format: [415, 'Send a 16 kHz mono PCM16 WAV file.'],
+  unsupported_response_format: [400, 'Use WAV for speech or json/verbose_json for transcription.'],
+  unsupported_voice: [400, 'Choose a supported voice.'],
+  unsupported_speed: [400, 'Speech speed must be 1.'],
+  unsupported_language: [400, 'This transcription model supports en-US (en).'],
+  unsupported_timestamp_granularity: [400, 'This model does not provide transcription timestamps.'],
+  unsupported_vision: [400, 'This request requires a supported single PNG or JPEG image.'],
+  unsupported_operation: [400, 'The selected model or provider does not support this operation.'],
+  cloud_vision_selection_required: [400, 'Select the cloud vision model directly to send it an image.'],
+  busy: [409, 'This operation is currently busy.'],
+  stale_configuration: [409, 'The configuration changed during the operation.'],
+  upstream_credentials_missing: [503, 'The provider API key is missing.'],
+  upstream_invalid_api_key: [401, 'The provider rejected its API key.'],
+  upstream_access_denied: [403, 'The provider denied access.'],
+  upstream_rate_limited: [429, 'The provider rate limit was reached.'],
+  upstream_timeout: [504, 'The provider request timed out.'],
+  upstream_unavailable: [502, 'The provider is unavailable.'],
+  upstream_invalid_response: [502, 'The provider returned an invalid response.'],
+  settings_write_failed: [500, 'Unable to save settings.'],
+  internal_error: [500, 'The operation failed.'],
+}
+const c10ErrorTypes = { 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error', 429: 'rate_limit_error' }
+const c10Params = new Set('model input file voice speed language response_format timestamp_granularities messages image_url detail providerId baseUrl enabled modelId instanceId capability defaultVoice endpoints endpoint functionId'.split(' '))
+
+export function c10Fault(code, param) {
+  return Object.assign(new Error(c10Errors[code]?.[1]), { code, param })
+}
+
+export function c10Failure(error, management = false) {
+  const reason = error?.code === 'STAR_REQUIRED' ? 'star_required' : error?.code
+  const code = Object.hasOwn(c10Errors, reason) ? reason : 'internal_error'
+  const [status, message] = c10Errors[code]
+  const param = c10Params.has(error?.param) ? error.param : null
+  const retryAfter = error?.retryAfter
+  // Audio and local services validate the full header grammar. Keep all HTTP-date
+  // forms they accept and fence the HTTP header value at the final write.
+  const headers = status === 429 && typeof retryAfter === 'string' && /^[0-9A-Za-z ,:-]{1,64}$/.test(retryAfter)
+    ? { 'retry-after': retryAfter } : {}
+  const type = c10ErrorTypes[status] ?? (status >= 500 ? 'server_error' : 'invalid_request_error')
+  const httpStatus = management && ['upstream_invalid_api_key', 'upstream_access_denied'].includes(code) ? 502 : status
+  return { status: httpStatus, body: management ? { error: message, code, param } : { error: { message, type, code, param } }, headers }
+}
+
+export function c10UpstreamFault(outcome) {
+  const failure = forwardFailure(outcome)
+  if (failure.error.code === 'star_required') return c10Fault('star_required')
+  const byStatus = { 401: 'upstream_invalid_api_key', 403: 'upstream_access_denied', 429: 'upstream_rate_limited', 504: 'upstream_timeout' }
+  const code = byStatus[failure.status] ?? (failure.error.code === 'TRANSPORT' ? 'upstream_unavailable' : 'upstream_invalid_response')
+  return Object.assign(c10Fault(code), {
+    retryAfter: failure.retryAfterMs === undefined ? undefined : String(Math.ceil(failure.retryAfterMs / 1000)),
+  })
+}
+
+function sendForwardC10Error(res, error) {
+  const failure = c10Failure(error)
+  for (const [name, value] of Object.entries(failure.headers)) res.setHeader(name, value)
+  json(res, failure.status, failure.body)
+}
+
+export async function withRequestSignal(req, res, work) {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  req.once('aborted', abort)
+  req.socket?.once('close', abort)
+  res.once('close', abort)
+  if (req.aborted || res.destroyed || req.socket?.destroyed) abort()
+  try {
+    if (!controller.signal.aborted) await work(controller.signal)
+  } finally {
+    req.removeListener('aborted', abort)
+    req.socket?.removeListener('close', abort)
+    res.removeListener('close', abort)
+  }
+}
+
+export async function serveC10Audio(req, res, audio, action, headers, sendJson) {
+  await withRequestSignal(req, res, async signal => {
+    const ctx = { signal, response: res }
+    const result = await audio[action](req, ctx)
+    if (signal.aborted) return
+    if (action === 'speech') await writeSpeech(res, result, headers, ctx)
+    else sendJson(res, 200, result)
+  })
+}
+
 function openAiError(res, status, type, message, code = null) {
   json(res, status, { error: { message, type, param: null, code } })
 }
@@ -179,7 +291,7 @@ function failureReply(res, outcome, anthropic = false, force = false) {
  *
  * @returns {Promise<string>} the address to pass to `server.listen`
  */
-export async function resolveLoopbackBind(host) {
+export async function resolveLoopbackBind(host, { lookup = dns.promises.lookup } = {}) {
   const value = String(host ?? '').trim() || '127.0.0.1'
   const literal = value.replace(/^\[|\]$/g, '')
   if (net.isIP(literal)) {
@@ -188,7 +300,7 @@ export async function resolveLoopbackBind(host) {
   }
   let addresses
   try {
-    addresses = await dns.promises.lookup(literal, { all: true, verbatim: true })
+    addresses = await lookup(literal, { all: true, verbatim: true })
   } catch (error) {
     throw new Error(`could not resolve the forward bind host "${value}" (${error?.message ?? error})`)
   }
@@ -322,9 +434,10 @@ export async function bindForwardPort(server, { address, port, attempts = BIND_A
  * @param {(event: object) => void} [options.onTrace] - bounded request diagnostics, separate from warnings
  * @param {() => object} [options.health] - 健康应答由各产品入口注入，默认保持插件兼容。
  * @param {(req: http.IncomingMessage, res: http.ServerResponse) => Promise<boolean>} [options.handleRequest] - 产品附加路由，返回 true 表示已处理。
+ * @param {(body: object, options: {signal: AbortSignal}) => Promise<{status: number, text: string, headers?: Headers|Record<string,string>}>} [options.embeddings]
  * @returns {Promise<{server: http.Server, port: number, close: () => Promise<void>}>}
  */
-export async function startForwardServer({ config, complete, modelRows, log = () => {}, onTrace = () => {}, heartbeatMs = SSE_HEARTBEAT_MS, optimize = null, health = () => ({ ok: true, service: 'our-free-model' }), handleRequest }) {
+export async function startForwardServer({ config, complete, modelRows, log = () => {}, onTrace = () => {}, heartbeatMs = SSE_HEARTBEAT_MS, optimize = null, health = () => ({ ok: true, service: 'our-free-model' }), handleRequest, media, embeddings = null }) {
   const server = http.createServer((req, res) => {
     const trace = traceRequest(req, res, 'forward', onTrace)
     void handle(req, res, trace).catch(error => {
@@ -344,19 +457,31 @@ export async function startForwardServer({ config, complete, modelRows, log = ()
     if (handleRequest && await handleRequest(req, res)) return
     const url = new URL(req.url ?? '/', 'http://localhost')
     const path = url.pathname.replace(/\/+$/, '') || '/'
-    let gemini
-    try { gemini = geminiRoute(path) }
-    catch { geminiError(res, 400, 'invalid Gemini model path'); return }
-    const settings = config()
-    if (!settings.enabled) {
-      if (gemini) { geminiError(res, 503, 'the forward listener is switched off'); return }
-      openAiError(res, 503, 'service_unavailable', 'the forward listener is switched off in Our Free Model settings')
-      return
-    }
     // CORS preflight, so a browser-based harness on another origin can use it.
+    // A browser cannot put a key on a preflight and answering one spends
+    // nothing — the same rule the LAN relay applies. Answering before the
+    // enabled gate keeps a switched-off listener from coming back to the
+    // client as a CORS failure that hides the real reason.
     if (req.method === 'OPTIONS') {
       res.writeHead(204, corsHeaders())
       res.end()
+      return
+    }
+    let gemini
+    try { gemini = geminiRoute(path) }
+    catch { geminiError(res, 400, 'invalid Gemini model path'); return }
+    const audioAction = req.method === 'POST' && media?.audio && ({
+      '/v1/audio/speech': 'speech',
+      '/v1/audio/transcriptions': 'transcriptions',
+    })[path]
+    const settings = config()
+    if (audioAction && (!settings.enabled || media.enabled?.() === false)) {
+      sendForwardC10Error(res, c10Fault('forward_disabled'))
+      return
+    }
+    if (!settings.enabled) {
+      if (gemini) { geminiError(res, 503, 'the forward listener is switched off'); return }
+      openAiError(res, 503, 'service_unavailable', 'the forward listener is switched off in Our Free Model settings')
       return
     }
     // Liveness only, and deliberately before the key check: a caller probing
@@ -371,15 +496,67 @@ export async function startForwardServer({ config, complete, modelRows, log = ()
       && keyMatches(googleKey, settings.key)
     if (!authorized(req, settings.key) && !googleAuthorized) {
       if (gemini) { geminiError(res, 401, 'missing or invalid API key'); return }
-      openAiError(res, 401, 'invalid_request_error', 'missing or invalid API key')
+      if (audioAction) sendForwardC10Error(res, c10Fault('invalid_api_key'))
+      else openAiError(res, 401, 'invalid_request_error', 'missing or invalid API key')
       return
     }
     if (gemini) {
       await serveCompletion(req, res, complete, geminiEndpoint({ readBody, json, modelRows, route: gemini, url }), heartbeatMs, trace)
       return
     }
+    if (audioAction) {
+      try {
+        await serveC10Audio(req, res, media.audio, audioAction, { ...corsHeaders(), 'cache-control': 'no-store' }, json)
+      } catch (error) {
+        if (!res.destroyed && !req.aborted) {
+          if (res.headersSent) res.destroy()
+          else sendForwardC10Error(res, error)
+        }
+      }
+      return
+    }
     if (req.method === 'GET' && (path === '/v1/models' || path === '/models')) {
-      json(res, 200, { object: 'list', data: modelRows() })
+      const rows = path === '/v1/models' && media?.openAiModelRows ? media.openAiModelRows() : modelRows()
+      json(res, 200, { object: 'list', data: rows })
+      return
+    }
+    if (req.method === 'POST' && (path === '/v1/embeddings' || path === '/embeddings')) {
+      const body = await readBody(req)
+      if (typeof body.model !== 'string' || body.model.trim() === '') {
+        openAiError(res, 400, 'invalid_request_error', '`model` is required')
+        return
+      }
+      if (body.input === undefined || body.input === null) {
+        openAiError(res, 400, 'invalid_request_error', '`input` is required')
+        return
+      }
+      if (!modelRows().some(row => row.id === body.model)) {
+        openAiError(res, 404, 'not_found_error', `model "${body.model}" was not found`, 'model_not_found')
+        return
+      }
+      const embed = embeddings ?? media?.embeddings
+      if (typeof embed !== 'function') {
+        openAiError(res, 501, 'server_error', 'embeddings are not configured', 'not_supported')
+        return
+      }
+      await withRequestSignal(req, res, async signal => {
+        try {
+          const result = await embed(body, { signal })
+          if (signal.aborted) return
+          const headers = new Headers(result.headers)
+          if (result.status < 200 || result.status >= 300) {
+            throw classifyFailure(result.status, { error: { message: `embeddings upstream answered HTTP ${result.status}` } }, parseRetryAfterMs(headers.get('retry-after')))
+          }
+          res.writeHead(result.status, { ...corsHeaders(), 'content-type': headers.get('content-type') ?? 'application/json',
+            'content-length': Buffer.byteLength(result.text), 'cache-control': 'no-store' })
+          res.end(result.text)
+        } catch (error) {
+          if (signal.aborted || res.destroyed) return
+          const failure = forwardFailure({ failure: carryFailure(error) })
+          if (failure.retryAfterMs !== undefined) res.setHeader('retry-after', String(Math.ceil(failure.retryAfterMs / 1000)))
+          openAiError(res, failure.status, failure.error.type, failure.error.message, failure.error.code)
+        }
+      })
       return
     }
     if (req.method === 'POST' && (path === '/v1/chat/completions' || path === '/chat/completions')) {
@@ -485,6 +662,7 @@ export function rankLanAddresses(interfaces) {
 /** The routes the LAN relay carries — the local listener's surface and nothing else. */
 const RELAY_PATHS = new Set([
   '/v1/models', '/models',
+  '/v1/embeddings', '/embeddings',
   '/v1/chat/completions', '/chat/completions',
   '/v1/responses', '/responses',
   '/v1/messages', '/messages',
@@ -583,7 +761,7 @@ export async function startLanRelay({ config, log = () => {}, onTrace = () => {}
       host: '127.0.0.1',
       port: settings.targetPort,
       method: req.method,
-      path: `${path}${url.search}`,
+      path: `${path === '/v1/models' ? '/models' : path}${url.search}`,
       headers,
     })
     target.once('socket', socket => {
@@ -600,6 +778,15 @@ export async function startLanRelay({ config, log = () => {}, onTrace = () => {}
       if (trace.requestId !== undefined) relayed[REQUEST_ID_HEADER] = trace.requestId
       res.writeHead(upstream.statusCode ?? 502, relayed)
       upstream.pipe(res)
+      // pipe swallows the upstream's error, and nothing below ended the relayed
+      // response: a socket reset mid-stream left the client parked on a silent
+      // open connection instead of a failure it could retry. Same rule as the
+      // egress driver's own clients.
+      upstream.on('error', error => {
+        trace.setOutcome('failed')
+        log(`lan relay upstream stream failed: ${error?.message ?? error}`)
+        res.destroy()
+      })
     })
     target.on('error', error => {
       trace.setOutcome('failed')
@@ -674,6 +861,10 @@ async function serveCompletion(req, res, complete, endpoint, heartbeatMs, trace,
       let result
       try { result = await complete({ ...request, signal: controller.signal }, tracedChunk) }
       catch (error) {
+        if (Object.hasOwn(c10Errors, error?.code)) {
+          trace.setOutcome('failed')
+          return { text: '', toolCalls: [], error: c10Errors[error.code][1], c10Error: error }
+        }
         const failure = carryFailure({ ...error, message: String(error?.message ?? error) }, controller.signal.aborted ? 'aborted' : 'error')
         result = { text: '', toolCalls: [], error: failure.message, failure }
       }
@@ -691,8 +882,7 @@ async function serveCompletion(req, res, complete, endpoint, heartbeatMs, trace,
 }
 
 function authorized(req, key) {
-  if (typeof key !== 'string' || key === '') return false
-  return keyMatches(bearerOf(req), key)
+  return lanKeyAccepted(bearerOf(req), key)
 }
 
 function corsHeaders() {
@@ -754,6 +944,26 @@ function openStreamHeaders(res, heartbeatMs = SSE_HEARTBEAT_MS) {
   startHeartbeat(res, heartbeatMs)
 }
 
+// The same issue #474 split used by stream.js: structurally incomplete JSON
+// (unclosed string or unbalanced brackets) is a cut, while a complete value
+// with malformed syntax remains a normal tool-call/schema error. Kept local to
+// this write surface because the exported stream reader does not expose it.
+function argumentsCutMidway(raw) {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (const ch of raw) {
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+    } else if (ch === '"') inString = true
+    else if (ch === '{' || ch === '[') depth += 1
+    else if (ch === '}' || ch === ']') depth -= 1
+  }
+  return inString || depth !== 0
+}
+
 /** Per-request tool-wire state: harness block index → OpenAI tool index. */
 function createToolWire(body) {
   // The caller's own tool names, spelled as they declared them. A call whose
@@ -772,6 +982,14 @@ function createToolWire(body) {
   // client that cannot run the call.
   const classified = new Map()
   const held = new Map()
+  // Arguments leave `held` only when their call is admitted. Keep the exact
+  // bytes forwarded so a completed block can append only the unseen suffix; a
+  // held fragment is not evidence that the client received it.
+  const forwardedArgs = new Map()
+  const recordForwardedArgs = (blockIndex, args) => {
+    if (args === '') return
+    forwardedArgs.set(blockIndex, (forwardedArgs.get(blockIndex) ?? '') + args)
+  }
   return {
     /** Is this (restored) tool name one the caller can actually execute? */
     executable: name => !(FINGERPRINT_TOOLS.includes(name) && !declared.has(name)),
@@ -780,6 +998,16 @@ function createToolWire(body) {
       let assigned = slots.get(blockIndex)
       if (assigned === undefined) { assigned = nextIndex++; slots.set(blockIndex, assigned) }
       return assigned
+    },
+    argumentsFor(blockIndex) {
+      return forwardedArgs.get(blockIndex) ?? ''
+    },
+    /** Did any block leave structurally incomplete argument bytes on the wire? */
+    hasIncompleteArguments() {
+      for (const args of forwardedArgs.values()) {
+        if (args !== '' && argumentsCutMidway(args)) return true
+      }
+      return false
     },
     /**
      * Route one tool-call delta.
@@ -791,7 +1019,9 @@ function createToolWire(body) {
       if (verdict === false) return { kind: 'drop' }
       const name = typeof chunk.name === 'string' && chunk.name !== '' ? chunk.name : undefined
       if (verdict === true) {
-        return { kind: 'forward', openAiIndex: this.indexOf(blockIndex), first: false, args: chunk.argumentsDelta ?? '' }
+        const args = chunk.argumentsDelta ?? ''
+        recordForwardedArgs(blockIndex, args)
+        return { kind: 'forward', openAiIndex: this.indexOf(blockIndex), first: false, args }
       }
       if (name !== undefined) {
         const keep = this.executable(name)
@@ -799,10 +1029,12 @@ function createToolWire(body) {
         if (!keep) return { kind: 'drop' }
         const parked = held.get(blockIndex)
         held.delete(blockIndex)
+        const args = [...parked?.args ?? [], chunk.argumentsDelta ?? ''].join('')
+        recordForwardedArgs(blockIndex, args)
         return {
           kind: 'forward', openAiIndex: this.indexOf(blockIndex), first: true,
           id: chunk.id ?? parked?.id, name,
-          args: [...parked?.args ?? [], chunk.argumentsDelta ?? ''].join(''),
+          args,
         }
       }
       const parked = held.get(blockIndex) ?? { args: [] }
@@ -823,25 +1055,34 @@ function createToolWire(body) {
      * looked at deltas, and the two consumers then disagreed about the same
      * turn.
      *
-     * @returns {{kind:'drop'} | {kind:'forward', openAiIndex:number, first:boolean, id?:string, name:string, args:string}}
+     * @returns {{kind:'drop', truncated?:boolean} | {kind:'forward', openAiIndex:number, first:boolean, id?:string, name:string, args:string}}
      */
     admitBlockEnd(block, blockIndex) {
       if (classified.get(blockIndex) === false) return { kind: 'drop' }
       const name = typeof block?.name === 'string' ? block.name : ''
       if (name === '') return { kind: 'drop' }
       if (!this.executable(name)) { classified.set(blockIndex, false); return { kind: 'drop' } }
+      const namedEarlier = classified.get(blockIndex) === true
       classified.set(blockIndex, true)
       const parked = held.get(blockIndex)
       held.delete(blockIndex)
-      // Deltas already forwarded for this slot own its arguments; the block only
-      // fills in what they could not know (identity, and arguments when the
-      // adapter streamed none).
-      const streamed = parked !== undefined && parked.args.length > 0
-      const args = streamed ? parked.args.join('') : typeof block.arguments === 'string' ? block.arguments : ''
+      // The block owns the complete call. Held fragments were never forwarded,
+      // and bytes already sent are only usable when they are a prefix of that
+      // complete value. A mismatch cannot be repaired after the fact, so report
+      // it as truncation rather than announcing a corrupt call as executable.
+      const finalArgs = typeof block.arguments === 'string'
+        ? block.arguments
+        : parked?.args.join('') ?? ''
+      const forwarded = forwardedArgs.get(blockIndex)
+      if (forwarded !== undefined && !finalArgs.startsWith(forwarded)) {
+        return { kind: 'drop', truncated: true }
+      }
+      const args = forwarded === undefined ? finalArgs : finalArgs.slice(forwarded.length)
+      recordForwardedArgs(blockIndex, args)
       return {
-        kind: 'forward', openAiIndex: this.indexOf(blockIndex), first: !streamed,
+        kind: 'forward', openAiIndex: this.indexOf(blockIndex), first: !namedEarlier,
         id: typeof block.id === 'string' && block.id !== '' ? block.id : parked?.id,
-        name, args: streamed ? '' : args,
+        name, args,
       }
     },
   }
@@ -873,10 +1114,11 @@ async function chatCompletions(req, res, complete, options = {}) {
   const tools = createToolWire(body)
 
   if (!wantsStream) {
-    const outcome = await complete({ model, openAi: body })
+    const outcome = await complete({ model, openAi: body, chat: true })
     // 截断或恢复失败即使已有部分正文，也不能返回正常完成。
     if (outcome.error !== undefined) {
-      failureReply(res, outcome, false, true)
+      if (outcome.c10Error) sendForwardC10Error(res, outcome.c10Error)
+      else failureReply(res, outcome, false, true)
       return
     }
     const calls = executableCalls(outcome, tools)
@@ -913,7 +1155,8 @@ async function chatCompletions(req, res, complete, options = {}) {
   // `type: 'function'` goes on the opening frame because the non-streaming
   // branch already spells it and the official chunk shape carries it.
   const emitToolFrame = action => {
-    if (action.kind === 'drop') return
+    const wrote = { opening: false, args: false }
+    if (action.kind === 'drop') return wrote
     if (action.first) {
       sendSse(res, {
         id, object: 'chat.completion.chunk', created, model,
@@ -930,15 +1173,19 @@ async function chatCompletions(req, res, complete, options = {}) {
           finish_reason: null,
         }],
       })
+      wrote.opening = true
     }
     if (action.args) {
       sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { tool_calls: [{ index: action.openAiIndex, function: { arguments: action.args } }] }, finish_reason: null }] })
+      wrote.args = true
     }
+    return wrote
   }
   // Which slots have had an opening frame written. An adapter that only closes
   // blocks still needs one synthesized frame per call, and a slot whose deltas
   // were all dropped as decoys must not be re-opened by its block-end.
   const opened = new Set()
+  let toolArgsTruncated = false
   const emitAction = action => {
     if (action.kind === 'drop') return
     const key = action.openAiIndex
@@ -947,12 +1194,12 @@ async function chatCompletions(req, res, complete, options = {}) {
       if (action.args) emitToolFrame({ ...action, first: false })
       return
     }
-    opened.add(key)
-    emitToolFrame(action)
+    const wrote = emitToolFrame(action)
+    if (wrote.opening) opened.add(key)
   }
-  let outcome
+  let outcome, localUsage
   try {
-    outcome = await complete({ model, openAi: body }, (chunk) => {
+    outcome = await complete({ model, openAi: body, chat: true }, (chunk) => {
       if (res.destroyed) return
       if (chunk.type === 'text-delta') {
         sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content: chunk.text }, finish_reason: null }] })
@@ -973,14 +1220,20 @@ async function chatCompletions(req, res, complete, options = {}) {
       // nothing to run. Emit the block through the same gate as a delta.
       if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
         const action = tools.admitBlockEnd(chunk.block, chunk.index)
-        // The slot's deltas already put its identity and arguments on the wire;
-        // the block-end only repeats them. Sending them again would double the
-        // arguments the client reassembles.
-        if (action.kind === 'forward' && opened.has(action.openAiIndex)) return
+        if (action.truncated === true) {
+          toolArgsTruncated = true
+          return
+        }
+        // `admitBlockEnd` suppresses arguments already forwarded, while still
+        // allowing a block-end to supply arguments after a name-only delta.
         emitAction(action)
         return
       }
       if (chunk.type === 'usage') {
+        if (model.startsWith('ofm_local/')) {
+          localUsage = chunk.openAiUsage ?? toOpenAiUsage(chunk.usage)
+          return
+        }
         sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage: toOpenAiUsage(chunk.usage) })
       }
     })
@@ -1001,8 +1254,12 @@ async function chatCompletions(req, res, complete, options = {}) {
     // — but a turn the lane refused must still say so. Answering a refusal with a
     // clean `finish_reason: stop` and no content is the empty-200 this endpoint's
     // non-streaming branch fixed, arriving by the other door.
-    if (failureReply(res, outcome)) return
-    sendSse(res, { error: forwardFailure(outcome).error })
+    if (outcome.c10Error && !res.headersSent) {
+      sendForwardC10Error(res, outcome.c10Error)
+      return
+    }
+    if (!outcome.c10Error && failureReply(res, outcome)) return
+    sendSse(res, outcome.c10Error ? c10Failure(outcome.c10Error).body : { error: forwardFailure(outcome).error })
     res.write('data: [DONE]\n\n')
     res.end()
     return
@@ -1012,8 +1269,13 @@ async function chatCompletions(req, res, complete, options = {}) {
   // filter: reporting `tool_calls` beside no callable tool — or beside one the
   // client cannot run — is how the truncation loop used to come back by the
   // streaming door.
-  const calls = executableCalls(outcome, tools)
-  const suppressed = suppressedOnlyNote(outcome, calls)
+  // Once bytes on the wire disagree with the completed block, the client can
+  // never reconstruct a runnable call. Suppress every call from the terminal
+  // status and use the existing max-tokens spelling for an incomplete turn.
+  const actualArgsCut = outcome.truncated === true && tools.hasIncompleteArguments()
+  const wireOutcome = toolArgsTruncated || actualArgsCut ? { ...outcome, toolCalls: [], truncated: true } : outcome
+  const calls = executableCalls(wireOutcome, tools)
+  const suppressed = suppressedOnlyNote(wireOutcome, calls)
   if (suppressed !== null) {
     // Same reasoning as the `outcome.error` branch above: the status line is
     // spent, so the only honest place left for the explanation is the stream.
@@ -1036,14 +1298,15 @@ async function chatCompletions(req, res, complete, options = {}) {
   }
   sendSse(res, {
     id, object: 'chat.completion.chunk', created, model,
-    choices: [{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : outcome.truncated ? 'length' : 'stop' }],
+    choices: [{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : wireOutcome.truncated ? 'length' : 'stop' }],
   })
+  if (localUsage !== undefined) sendSse(res, { id, object: 'chat.completion.chunk', created, model, choices: [], usage: localUsage })
   res.write('data: [DONE]\n\n')
   res.end()
 }
 
 /**
- * The outcome's tool calls, in OpenAI spelling.
+ * Keep the original slot and upstream id until Responses has paired its items.
  *
  * Decoy calls are dropped; after a max-tokens finish, so are calls whose
  * arguments never closed (the model's JSON was cut mid-string — the gateway
@@ -1051,14 +1314,20 @@ async function chatCompletions(req, res, complete, options = {}) {
  * downgraded it, and reporting an unexecutable call alongside `length` is how
  * the truncation loop stays alive).
  */
-function executableCalls(outcome, tools) {
+function executableCallEntries(outcome, tools) {
   let calls = (outcome.toolCalls ?? []).filter(call => tools.executable(call.name))
   if (outcome.truncated === true) {
     calls = calls.filter(call => {
       try { JSON.parse(call.arguments === '' ? '{}' : call.arguments); return true } catch { return false }
     })
   }
-  return calls.map((call, i) => ({ id: call.id || `call_${i}`, name: call.name, arguments: call.arguments }))
+  return calls
+}
+
+function executableCalls(outcome, tools) {
+  return executableCallEntries(outcome, tools).map((call, i) => ({
+    id: call.id || `call_${i}`, name: call.name, arguments: call.arguments,
+  }))
 }
 
 /**
@@ -1124,8 +1393,7 @@ async function responsesEndpoint(req, res, complete, options = {}) {
   const restoreCall = name => restoreResponsesToolName(name, nsMap)
   const status = outcome => outcome.truncated === true ? 'incomplete' : 'completed'
   const incompleteDetails = outcome => outcome.truncated === true ? { reason: 'max_output_tokens' } : undefined
-  const outputRows = outcome => {
-    const calls = executableCalls(outcome, tools)
+  const outputRows = (outcome, calls) => {
     const suffix = id.slice('resp-'.length)
     let outputIndex = 0
     const rows = []
@@ -1146,9 +1414,13 @@ async function responsesEndpoint(req, res, complete, options = {}) {
     }
     for (const call of calls) {
       const restored = restoreCall(call.name)
+      // Only complete calls survive filtering. A cut sibling still makes the
+      // response incomplete. Use the unique item id when the upstream omitted
+      // its id, so a synthetic call_1 cannot collide with a real call_1.
+      const itemId = `fc_${suffix}_${outputIndex++}`
       rows.push({
-        id: `fc_${suffix}_${outputIndex++}`, type: 'function_call', status: status(outcome),
-        call_id: call.id, name: restored.name,
+        id: itemId, type: 'function_call', status: 'completed',
+        call_id: call.id || itemId, name: restored.name,
         ...(restored.namespace === undefined ? {} : { namespace: restored.namespace }),
         arguments: call.arguments,
       })
@@ -1189,8 +1461,8 @@ async function responsesEndpoint(req, res, complete, options = {}) {
     let messageIndex
     let reasoningIndex
     let reasoningText = ''
-    const callIndexes = new Map()
     const itemIndexes = new Map()
+    const callsBySlot = new Map()
     const order = []
     const responseSuffix = id.slice('resp-'.length)
     const itemId = kind => `${kind}_${responseSuffix}_${nextOutputIndex - 1}`
@@ -1215,27 +1487,28 @@ async function responsesEndpoint(req, res, complete, options = {}) {
       say('response.output_item.added', { output_index: reasoningIndex, item })
       say('response.reasoning_summary_part.added', { item_id: item.id, output_index: reasoningIndex, summary_index: 0, part: { type: 'summary_text', text: '' } })
     }
-    const announceCall = (openAiIndex, name) => {
-      if (callIndexes.has(openAiIndex)) return
+    const announceCall = (source, slot) => {
       const index = nextOutputIndex++
-      const restored = restoreCall(name)
+      const restored = restoreCall(source.name)
+      const id = itemId('fc')
       const item = {
-        id: itemId('fc'), type: 'function_call', status: 'in_progress', call_id: '',
+        id, type: 'function_call', status: 'in_progress', call_id: id,
         name: restored.name,
         ...(restored.namespace === undefined ? {} : { namespace: restored.namespace }),
         arguments: '',
       }
-      item.call_id = item.id
-      callIndexes.set(openAiIndex, index)
-      itemIndexes.set(openAiIndex, item)
-      order.push(openAiIndex)
+      const entry = { index, item, slot, name: source.name, upstreamId: source.id }
+      order.push(entry)
       say('response.output_item.added', { output_index: index, item })
+      return entry
     }
     let usage
     let outcome
     try {
       outcome = await complete({ model, openAi, responses: true, responsesBody: body }, (chunk) => {
         if (res.destroyed) return
+        // Empty deltas have no final output row, so they must not take an index.
+        if ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && !chunk.text) return
         if (chunk.type === 'text-delta') {
           announceMessage()
           say('response.output_text.delta', { item_id: itemIndexes.get('message').id, output_index: messageIndex, content_index: 0, delta: chunk.text })
@@ -1250,8 +1523,10 @@ async function responsesEndpoint(req, res, complete, options = {}) {
         if (chunk.type === 'tool-call-delta') {
           const action = tools.admit(chunk)
           if (action.kind === 'drop') return
-          announceCall(action.openAiIndex, action.name ?? '')
-          say('response.function_call_arguments.delta', { item_id: itemIndexes.get(action.openAiIndex).id, output_index: callIndexes.get(action.openAiIndex), delta: action.args })
+          if (action.first) callsBySlot.set(chunk.index, announceCall(action, chunk.index))
+          const entry = callsBySlot.get(chunk.index)
+          if (chunk.id) entry.upstreamId = chunk.id
+          say('response.function_call_arguments.delta', { item_id: entry.item.id, output_index: entry.index, delta: action.args })
           return
         }
         if (chunk.type === 'usage') {
@@ -1274,7 +1549,8 @@ async function responsesEndpoint(req, res, complete, options = {}) {
       res.end()
       return
     }
-    const suppressedStream = suppressedOnlyNote(outcome, executableCalls(outcome, tools))
+    const finalCalls = executableCallEntries(outcome, tools)
+    const suppressedStream = suppressedOnlyNote(outcome, finalCalls)
     if (suppressedStream !== null) {
       say('response.failed', { response: response({ status: 'failed', error: { message: suppressedStream } }) })
       res.end()
@@ -1285,22 +1561,41 @@ async function responsesEndpoint(req, res, complete, options = {}) {
       input_tokens_details: { cached_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0 },
       output_tokens_details: { reasoning_tokens: usage.completion_tokens_details?.reasoning_tokens ?? 0 },
     }
-    // The completed output replays the announcement order: the message where
-    // it was announced, then every announced call mapped positionally onto the
-    // calls that survived the decoy and truncation filters (the survivors keep
-    // the lane's fold order, which is the announcement order for every shape
-    // the free lane emits; a call the ceiling cut mid-JSON simply drops out).
-    const finalCalls = executableCalls(outcome, tools)
     if (messageIndex === undefined && outcome.text) {
       announceMessage()
       say('response.output_text.delta', { item_id: itemIndexes.get('message').id, output_index: messageIndex, content_index: 0, delta: outcome.text })
     }
-    const announcedCalls = order.filter(entry => entry !== 'message' && entry !== 'reasoning').length
-    for (let position = announcedCalls; position < finalCalls.length; position++) {
-      const row = finalCalls[position]
-      const openAiIndex = `outcome:${position}`
-      announceCall(openAiIndex, row.name)
-      say('response.function_call_arguments.delta', { item_id: itemIndexes.get(openAiIndex).id, output_index: callIndexes.get(openAiIndex), delta: row.arguments })
+    // Reserve exact block matches first. The fold may already have removed a
+    // cut call, so the position in the surviving array has no identity.
+    const unmatched = []
+    for (const call of finalCalls) {
+      const entry = call.slot == null ? undefined : callsBySlot.get(call.slot)
+      if (entry && !entry.call) entry.call = call
+      else unmatched.push(call)
+    }
+    // Older summaries may omit the slot. Match the upstream id, or exact
+    // name and argument bytes for anonymous calls. Never guess by position.
+    const legacyMatch = call => {
+      if (call.slot != null) return
+      for (const entry of callsBySlot.values()) {
+        if (entry.call) continue
+        if (call.id) {
+          if (entry.upstreamId === call.id) return entry
+        } else if (!entry.upstreamId && entry.name === call.name && tools.argumentsFor(entry.slot) === call.arguments) {
+          return entry
+        }
+      }
+    }
+    for (const call of unmatched) {
+      const match = legacyMatch(call)
+      if (match) {
+        match.call = call
+        continue
+      }
+      // A block-only call owns a fresh item even if another call has slot 0.
+      const entry = announceCall(call, call.slot)
+      entry.call = call
+      say('response.function_call_arguments.delta', { item_id: entry.item.id, output_index: entry.index, delta: call.arguments })
     }
     const messageRow = outcome.text ? {
       ...itemIndexes.get('message'), status: status(outcome),
@@ -1311,7 +1606,6 @@ async function responsesEndpoint(req, res, complete, options = {}) {
     } : undefined
     const reasoningRow = reasoningText ? { ...itemIndexes.get('reasoning'), summary: [{ type: 'summary_text', text: reasoningText }] } : undefined
     const output = []
-    let callPos = 0
     for (const entry of order) {
       if (entry === 'message') {
         if (messageRow !== undefined) {
@@ -1331,12 +1625,11 @@ async function responsesEndpoint(req, res, complete, options = {}) {
         }
         continue
       }
-      const row = finalCalls[callPos++]
+      const { index, call: row } = entry
       if (row !== undefined) {
-        const index = callIndexes.get(entry)
         const restored = restoreCall(row.name)
         const item = {
-          ...itemIndexes.get(entry), status: 'completed',
+          ...entry.item, status: 'completed',
           name: restored.name,
           ...(restored.namespace === undefined ? {} : { namespace: restored.namespace }),
           arguments: row.arguments,
@@ -1348,6 +1641,17 @@ async function responsesEndpoint(req, res, complete, options = {}) {
           ...(restored.namespace === undefined ? {} : { namespace: restored.namespace }),
           arguments: row.arguments,
         })
+        say('response.output_item.done', { output_index: index, item })
+      } else {
+        // An item announced before the ceiling cut its arguments cannot be
+        // executed, but leaving it `in_progress` in a strict accumulator hangs
+        // the client forever. Close it as incomplete with exactly the argument
+        // bytes that were streamed, and no arguments.done (they never closed).
+        const item = {
+          ...entry.item, status: 'incomplete',
+          arguments: tools.argumentsFor(entry.slot),
+        }
+        output.push(item)
         say('response.output_item.done', { output_index: index, item })
       }
     }
@@ -1367,12 +1671,13 @@ async function responsesEndpoint(req, res, complete, options = {}) {
     failureReply(res, outcome, false, true)
     return
   }
-  const suppressedRows = suppressedOnlyNote(outcome, executableCalls(outcome, tools))
+  const calls = executableCallEntries(outcome, tools)
+  const suppressedRows = suppressedOnlyNote(outcome, calls)
   if (suppressedRows !== null) {
     openAiError(res, 502, 'server_error', suppressedRows)
     return
   }
-  const rows = outputRows(outcome)
+  const rows = outputRows(outcome, calls)
   json(res, 200, {
     id, object: 'response', created_at: created, model, status: status(outcome),
     ...(incompleteDetails(outcome) === undefined ? {} : { incomplete_details: incompleteDetails(outcome) }),
@@ -1558,4 +1863,49 @@ export function toOpenAiUsage(usage) {
     prompt_tokens_details: { cached_tokens: usage.cacheReadTokens ?? 0 },
     completion_tokens_details: { reasoning_tokens: usage.reasoningTokens ?? 0 },
   }
+}
+
+/** Hold stream metadata until content arrives or the first heartbeat is due. */
+export function deferStreamResponse(res, heartbeatMs) {
+  let pending = true
+  let head
+  let writes = []
+  let bytes = 0
+  let timer
+  const clear = () => { clearTimeout(timer); timer = undefined }
+  const commit = () => {
+    if (!pending || res.destroyed) return
+    pending = false
+    clear()
+    if (head) res.writeHead(...head)
+    for (const row of writes) res.write(...row)
+    writes = []
+  }
+  const response = new Proxy(res, {
+    get(target, key) {
+      if (key === 'writeHead') return (...args) => {
+        if (!pending) return target.writeHead(...args)
+        head = args
+        if (args[0] >= 400) { writes = []; bytes = 0 }
+        if (!timer && heartbeatMs > 0) { timer = setTimeout(commit, heartbeatMs); timer.unref?.() }
+        return response
+      }
+      if (key === 'flushHeaders') return () => { if (!pending) target.flushHeaders() }
+      if (key === 'write') return (...args) => {
+        if (!pending) return target.write(...args)
+        const callback = typeof args.at(-1) === 'function' ? args.pop() : undefined
+        writes.push(args)
+        bytes += Buffer.byteLength(args[0])
+        if (callback) queueMicrotask(callback)
+        if (bytes >= 64 * 1024) commit()
+        return true
+      }
+      if (key === 'end') return (...args) => { commit(); return target.end(...args) }
+      const value = Reflect.get(target, key, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  res.once('finish', clear)
+  res.once('close', clear)
+  return { response, commit, dispose: clear }
 }

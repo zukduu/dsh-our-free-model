@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { once } from 'node:events'
 import { verifyLoginLaunchers, verifyLoginTerminal } from './standalone-login-terminal-test.mjs'
+import { createMarketStatsHttpHandler, createMarketStatsService } from '../packages/market-service/index.mjs'
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ofm-management-'))
 const dataDir = path.join(scratch, 'data')
@@ -13,6 +14,8 @@ const kilo = 'nvidia/nemotron-3.5-lightning:free'
 let calls = 0
 let failedListing = ''
 let emptyFreeListing = false
+let freeListing = model
+let kiloListing = kilo
 let holdNextCall = false
 let notifyCall
 let notifyClosed
@@ -28,8 +31,8 @@ const upstream = http.createServer((req, res) => {
       }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ data: source === 'kilo'
-        ? [{ id: kilo, isFree: true, name: '测试免费模型' }]
-        : emptyFreeListing ? [] : [{ id: model }] }))
+        ? kiloListing === null ? [] : [{ id: kiloListing, isFree: true, name: '测试免费模型' }]
+        : emptyFreeListing || freeListing === null ? [] : [{ id: freeListing }] }))
     } else {
       calls++
       if (holdNextCall) {
@@ -52,6 +55,16 @@ await once(upstream, 'listening')
 const base = `http://127.0.0.1:${upstream.address().port}`
 process.env.OUR_FREE_MODEL_BASE = base
 process.env.OUR_FREE_MODEL_KILO_BASE = base
+const marketStatsService = await createMarketStatsService({
+  directory: path.join(scratch, 'market-stats'),
+  secret: Buffer.alloc(32, 0x5a),
+  knownItems: ['raccoon', 'autoclaw'],
+})
+const marketStatsHandler = createMarketStatsHttpHandler({ service: marketStatsService })
+const marketStatsServer = http.createServer((req, res) => { void marketStatsHandler(req, res) })
+marketStatsServer.listen(0, '127.0.0.1')
+await once(marketStatsServer, 'listening')
+process.env.OFM_MARKET_STATS_ENDPOINT = `http://127.0.0.1:${marketStatsServer.address().port}`
 const { startStandalone } = await import('../packages/standalone/service.mjs')
 let service
 let cookie
@@ -102,9 +115,48 @@ const login = async body => {
   return setCookie.split(';')[0]
 }
 
+async function verifyCoreManagementSummary() {
+  const { createModelRuntime, createRuntimeStores } = await import('../src/core/runtime.js')
+  const { createManagement } = await import('../packages/standalone/management.mjs')
+  const coreDataDir = path.join(scratch, 'core-management')
+  const coreKey = 'isolated-core-management-summary'
+  const logger = { warn() {} }
+  const stores = createRuntimeStores({ dataDir: coreDataDir, logger })
+  stores.settings.update({ enabled: true, exposeRegionModels: true, combos: [], forwardKey: coreKey })
+  const runtime = createModelRuntime({ ...stores, logger })
+  const management = createManagement({
+    stores, runtime,
+    info: () => ({ version: 'core-composition-test', dataDir: coreDataDir, networkMode: 'fixture' }),
+  })
+  const server = http.createServer((req, res) => {
+    void management.handleRequest(req, res).then(handled => {
+      if (!handled) { res.writeHead(404); res.end() }
+    })
+  })
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    management.setPort(server.address().port)
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/management/summary`, {
+      headers: { authorization: `Bearer ${coreKey}` }, signal: AbortSignal.timeout(10000),
+    })
+    assert.equal(response.status, 200)
+    const summary = await response.json()
+    assert.equal(summary.catalog.length, 6)
+    assert.equal(summary.catalog.every(row => row.routable === true), true)
+  } finally {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await management.dispose()
+    runtime.dispose()
+    stores.dispose()
+  }
+}
+
 try {
   await check('macOS 与 Windows 固定启动器安全引用路径，令牌只经 stdin 复制', verifyLoginLaunchers)
   await check('本机取令牌入口限制来源与参数，拒绝并发且不泄露密钥或创建会话', verifyLoginTerminal)
+  await check('真实核心运行时与管理直接组合时摘要仍可读取', verifyCoreManagementSummary)
   service = await startStandalone({ dataDir, port: 0, refresh: false, logger: { warn() {} } })
   key = getKey()
   await check('页面资源本地提供且不包含密钥，健康接口仍兼容', async () => {
@@ -159,6 +211,34 @@ try {
     assert.equal((await request('/api/management/session', { cookie: '', body: { bootstrapToken } })).status, 401)
     const secondCookie = await login({ key })
     assert.notEqual(cookie, secondCookie)
+  })
+  await check('市场统计经管理会话读取并可持久化点赞与取消', async () => {
+    const first = await request('/api/management/plugins')
+    assert.equal(first.status, 200)
+    const initial = await first.json()
+    assert.equal(initial.marketStats.freshness, 'fresh')
+    assert.ok(Array.isArray(initial.marketStats.items))
+    assert.ok(initial.marketStats.items.filter(item => item.known !== true).every(item => item.likeCount === null && item.downloads === null),
+      'items outside the configured allowlist retain unknown counts')
+
+    const like = await request('/api/management/plugins/market-stats/like', {
+      body: { id: 'raccoon', idempotencyKey: 'management-like-raccoon' },
+    })
+    assert.equal(like.status, 200)
+    const liked = await like.json()
+    assert.equal(liked.known, true)
+    assert.equal(liked.liked, true)
+    assert.equal(liked.likeCount, 1)
+
+    const unlike = await request('/api/management/plugins/market-stats/unlike', {
+      body: { id: 'raccoon', idempotencyKey: 'management-unlike-raccoon' },
+    })
+    assert.equal(unlike.status, 200)
+    const unliked = await unlike.json()
+    assert.equal(unliked.known, true)
+    assert.equal(unliked.liked, false)
+    assert.equal(unliked.likeCount, 0)
+    assert.ok(!JSON.stringify(unliked).includes(key))
   })
   await check('摘要与统计不泄露密钥，管理会话不能调用推理接口', async () => {
     const response = await request('/api/management/summary')
@@ -245,12 +325,20 @@ try {
   })
   await check('刷新不默认推理，主动探测和单模型测试执行核心并写入统计', async () => {
     const before = calls
-    assert.equal((await request('/api/management/models/refresh', { body: {} })).status, 200)
+    const listed = await request('/api/management/models/refresh', { body: {} })
+    assert.equal(listed.status, 200)
+    assert.equal(Object.hasOwn(await listed.json(), 'probe'), false, '不探测时不带 probe 字段')
     assert.equal(calls, before)
     const models = (await (await request('/api/management/summary')).json()).catalog
     assert.deepEqual(models.map(row => row.id), [model, kilo])
-    assert.equal((await request('/api/management/models/refresh', { body: { probe: true } })).status, 200)
+    const probed = await request('/api/management/models/refresh', { body: { probe: true } })
+    assert.equal(probed.status, 200)
     assert.equal(calls, before + 1)
+    // #1249：响应点名本轮探测的模型与判定，前端据此提示，而不是笼统地报「已完成」。
+    const { probe } = await probed.json()
+    assert.deepEqual(Object.keys(probe), [model])
+    assert.equal(probe[model].state, 'available')
+    assert.ok(Number.isFinite(probe[model].latencyMs))
     assert.equal((await request('/api/management/models/refresh', { body: { probe: 'yes' } })).status, 400)
     const tested = await request('/api/management/models/test', { body: { model } })
     assert.equal(tested.status, 200)
@@ -272,6 +360,37 @@ try {
     assert.equal(stats.turns, 1)
     assert.equal(stats.grand.input, 11)
     assert.equal(stats.grand.output, 7)
+  })
+  await check('并发普通刷新复用探测时，只有显式探测的响应携带判定', async () => {
+    const before = calls
+    const runtime = service.runtime
+    const refresh = runtime.refreshCatalog
+    // 两个 HTTP 请求都到达后，先启动真实探测，再让普通刷新复用它。
+    const plainArrived = Promise.withResolvers()
+    const probeStarted = Promise.withResolvers()
+    runtime.refreshCatalog = async function (options) {
+      if (options.probe) {
+        await plainArrived.promise
+        const result = refresh.call(this, options)
+        probeStarted.resolve()
+        return result
+      }
+      plainArrived.resolve()
+      await probeStarted.promise
+      return refresh.call(this, options)
+    }
+    try {
+      const [probed, plain] = await Promise.all([true, false].map(async probe => {
+        const response = await request('/api/management/models/refresh', { body: { probe } })
+        assert.equal(response.status, 200)
+        return response.json()
+      }))
+      assert.equal(calls, before + 1)
+      assert.equal(probed.probe[model].state, 'available')
+      assert.equal(Object.hasOwn(plain, 'probe'), false)
+    } finally {
+      runtime.refreshCatalog = refresh
+    }
   })
   await check('刷新逐来源报告失败与保留的行数，恢复后不残留失败状态', async () => {
     const before = calls
@@ -302,6 +421,81 @@ try {
       assert.equal(calls, before, '清单失败不能触发推理或探测')
     } finally { failedListing = ''; emptyFreeListing = false }
   })
+  await check('同一 Beam 家族在 Kilo 离场、缓存失败和归队时沿用同一保存记录', async () => {
+    const beamFree = 'beam-free'
+    const beamKilo = 'reflection/beam-free'
+    const refresh = async () => {
+      const response = await request('/api/management/models/refresh', { body: {} })
+      assert.equal(response.status, 200)
+      return response.json()
+    }
+    const listing = async () => (await (await request('/v1/models', {
+      headers: { authorization: `Bearer ${key}` },
+    })).json()).data.map(row => row.id)
+    const summary = async () => (await request('/api/management/summary')).json()
+    try {
+      freeListing = beamFree
+      kiloListing = beamKilo
+      failedListing = ''
+      assert.equal((await request('/api/management/settings', { body: { hiddenModelIds: [] } })).status, 200)
+      assert.deepEqual((await refresh()).catalog.map(row => row.id), [beamFree, beamKilo])
+      assert.deepEqual(await listing(), [beamFree, beamKilo])
+
+      assert.equal((await request('/api/management/settings', {
+        body: { hiddenModelIds: [beamKilo] },
+      })).status, 200)
+      const linked = await summary()
+      assert.deepEqual(linked.catalog.map(row => [row.id, row.hiddenByUser, row.hiddenIds]), [
+        [beamFree, true, [beamKilo]], [beamKilo, true, [beamKilo]],
+      ])
+      assert.deepEqual(await listing(), [])
+
+      kiloListing = null
+      failedListing = 'kilo'
+      const failed = await refresh()
+      assert.deepEqual(failed.sources.kilo, { ok: false, count: 1 })
+      assert.deepEqual(failed.catalog.map(row => row.id), [beamFree, beamKilo])
+      assert.deepEqual(await listing(), [], 'a failed refresh keeps the cached family rows and their visibility')
+
+      failedListing = ''
+      const shrunk = await refresh()
+      assert.deepEqual(shrunk.sources.kilo, { ok: true, count: 0 })
+      assert.deepEqual(shrunk.catalog.map(row => row.id), [beamFree])
+      assert.deepEqual((await summary()).settings.hiddenModelIds, [beamKilo])
+      assert.deepEqual(await listing(), [beamFree], 'the departed Kilo record pauses family impact')
+      const afterShrink = await summary()
+      assert.deepEqual([
+        afterShrink.catalog.find(row => row.id === beamFree)?.hiddenByUser,
+        afterShrink.catalog.find(row => row.id === beamFree)?.hiddenIds,
+      ], [false, []])
+
+      assert.equal((await request('/api/management/settings', {
+        body: { hiddenModelIds: [beamKilo, beamFree] },
+      })).status, 200)
+      const bothSaved = await summary()
+      const freeRow = bothSaved.catalog.find(row => row.id === beamFree)
+      const restored = bothSaved.settings.hiddenModelIds.filter(id => !new Set(freeRow.hiddenIds).has(id))
+      assert.deepEqual([freeRow.hiddenByUser, freeRow.hiddenIds, restored], [true, [beamFree], [beamKilo]])
+      assert.equal((await request('/api/management/settings', { body: { hiddenModelIds: restored } })).status, 200)
+      assert.deepEqual(await listing(), [beamFree])
+
+      kiloListing = beamKilo
+      assert.deepEqual((await refresh()).catalog.map(row => row.id), [beamFree, beamKilo])
+      const returned = await summary()
+      assert.deepEqual(returned.catalog.map(row => [row.id, row.hiddenByUser, row.hiddenIds]), [
+        [beamFree, true, [beamKilo]], [beamKilo, true, [beamKilo]],
+      ])
+      assert.deepEqual(returned.settings.hiddenModelIds, [beamKilo])
+      assert.deepEqual(await listing(), [], 'the retained Kilo record re-links when the row returns')
+    } finally {
+      freeListing = model
+      kiloListing = kilo
+      failedListing = ''
+      emptyFreeListing = false
+      await request('/api/management/settings', { body: { hiddenModelIds: [] } })
+      await refresh()
+    }
+  })
   await check('账号渠道刷新逐供应商返回失败、行数和恢复结果', async () => {
     const channelDir = path.join(scratch, 'channel-refresh')
     fs.mkdirSync(channelDir, { recursive: true })
@@ -329,8 +523,8 @@ try {
         assert.equal(response.status, 200)
         const result = await response.json()
         assert.deepEqual(result.sources.trae, { ok: !failed, count: failed ? 0 : 1 })
-        assert.deepEqual(result.sources.qodercn, { ok: true, count: 1 })
-        assert.deepEqual(result.sources.free, { ok: true, count: 1 })
+        assert.deepEqual(result.sources.qodercn, { ok: true, count: 1 }, JSON.stringify({ failed, sources: result.sources }))
+        assert.deepEqual(result.sources.free, { ok: true, count: 1 }, JSON.stringify({ failed, sources: result.sources }))
         assert.equal(result.catalog.filter(row => row.channel === 'trae').length, failed ? 0 : 1)
         assert.equal(JSON.stringify(result).includes('fixture-private-token'), false)
       }
@@ -398,13 +592,46 @@ try {
   })
   await check('模型隐藏只过滤公开清单，保留管理入口和历史调用并持久化', async () => {
     const listing = async () => (await (await request('/v1/models', { headers: { authorization: `Bearer ${key}` } })).json()).data
-    assert.equal((await request('/api/management/settings', { body: { hiddenModelIds: [model, model] } })).status, 200)
+    assert.equal((await request('/api/management/settings', {
+      body: { hiddenModelIds: [model, model, 'unrelated-hidden-probe'] },
+    })).status, 200)
     assert.deepEqual((await listing()).map(row => row.id), [kilo])
     const summary = await (await request('/api/management/summary')).json()
-    assert.deepEqual(summary.settings.hiddenModelIds, [model])
+    assert.deepEqual(summary.settings.hiddenModelIds, [model, 'unrelated-hidden-probe'])
     assert.equal(summary.catalog.find(row => row.id === model).hiddenByUser, true)
+    assert.deepEqual(summary.catalog.find(row => row.id === model).hiddenIds, [model],
+      'the hidden row receives only its own stored family ids')
+    assert.deepEqual(summary.catalog.find(row => row.id === kilo).hiddenIds, [],
+      'an unrelated Kilo row receives no hidden ids and is not leaked the blacklist')
     assert.equal(summary.catalog.find(row => row.id === model).routable, false)
     assert.equal(JSON.stringify(summary).includes(key), false)
+    assert.equal((await request('/api/management/settings', {
+      body: { hiddenModelIds: [], hideFreeModels: false, hideEacModels: false,
+        visibilityPolicy: { mode: 'blocklist', hiddenLanes: ['kilo'], visibleIds: [] } },
+    })).status, 200)
+    const laneSummary = await (await request('/api/management/summary')).json()
+    const laneFree = laneSummary.catalog.find(row => row.id === model)
+    const laneKilo = laneSummary.catalog.find(row => row.id === kilo)
+    assert.deepEqual([laneFree.visibilityLane, laneFree.hiddenByLane, laneFree.hiddenByAllowlist], ['free', false, false])
+    assert.deepEqual([laneKilo.visibilityLane, laneKilo.hiddenByLane, laneKilo.routable], ['kilo', true, false])
+    assert.equal((await request('/api/management/settings', {
+      body: { visibilityPolicy: { mode: 'allowlist', hiddenLanes: [], visibleIds: [model] } },
+    })).status, 200)
+    const allowSummary = await (await request('/api/management/summary')).json()
+    const allowFree = allowSummary.catalog.find(row => row.id === model)
+    const allowKilo = allowSummary.catalog.find(row => row.id === kilo)
+    assert.deepEqual([allowFree.hiddenByAllowlist, allowFree.visibleIds, allowFree.routable], [false, [model], true])
+    assert.deepEqual([allowKilo.hiddenByAllowlist, allowKilo.visibleIds, allowKilo.routable], [true, [], false])
+    assert.equal((await request('/api/management/settings', {
+      body: { visibilityPolicy: { mode: 'blocklist', hiddenLanes: [], visibleIds: [] } },
+    })).status, 200)
+    const historical = await request('/v1/chat/completions', {
+      cookie: '',
+      headers: { authorization: `Bearer ${key}` },
+      body: { model, messages: [{ role: 'user', content: 'hidden history still works' }] },
+    })
+    assert.equal(historical.status, 200, 'a hidden id with saved history remains callable')
+    assert.equal((await historical.json()).choices[0].message.content, 'OK')
     assert.equal((await request('/api/management/models/test', { body: { model } })).status, 200,
       'hidden history ids remain callable')
     assert.equal((await request('/api/management/settings', { body: { hiddenModelIds: [], hideFreeModels: true, hideEacModels: true } })).status, 200)
@@ -499,6 +726,9 @@ try {
   })
 } finally {
   await service?.close()
+  marketStatsServer.closeAllConnections()
+  await new Promise(resolve => marketStatsServer.close(resolve))
+  await marketStatsService.close()
   upstream.closeAllConnections()
   await new Promise(resolve => upstream.close(resolve))
   const cleanupTarget = fs.realpathSync(scratch)

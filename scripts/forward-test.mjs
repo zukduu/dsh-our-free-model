@@ -32,7 +32,7 @@ import { V2_OFFICIAL_TOOL_ORDER } from '../src/o2a/official-tools.js'
 import { readStream } from '../src/stream.js'
 import { applyFingerprint } from '../src/upstream.js'
 import { fromOpenAiMessages } from '../index.js'
-import { publicModelRows } from '../src/core/completion.js'
+import { createForwardCompletion, publicModelRows } from '../src/core/completion.js'
 import { until } from './lib/fake-kernel.mjs'
 
 let failures = 0
@@ -117,6 +117,14 @@ function sseFrames(body) {
 
 const toolCallDeltas = body => sseFrames(body)
   .flatMap(frame => frame.choices?.[0]?.delta?.tool_calls ?? [])
+
+const toolArgumentsByIndex = body => {
+  const args = new Map()
+  for (const frame of toolCallDeltas(body)) {
+    args.set(frame.index, (args.get(frame.index) ?? '') + (frame.function?.arguments ?? ''))
+  }
+  return args
+}
 
 for (const endpoint of ['/v1/chat/completions', '/v1/responses', '/v1/messages']) {
   await checkAsync(endpoint + ' preserves composite and virtual model identities (#323, #379)', async () => {
@@ -314,6 +322,291 @@ await checkAsync('a block-end after its own deltas never doubles the arguments (
   assert.equal(frames.map(frame => frame.function?.arguments ?? '').join(''), '{"file":"x"}',
     'the block-end must not append the arguments its deltas already sent')
   assert.equal(frames.filter(frame => frame.id !== undefined).length, 1, 'identity rides one frame only')
+})
+
+await checkAsync('held arguments are emitted once when a block-end supplies the name (#829 boundary)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  // Arguments can arrive before the adapter has restored the call's name. They
+  // are held to keep decoys off the wire, but the block-end must still turn the
+  // completed call into runnable frames once its name confirms the target.
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 0, id: 'call_x', argumentsDelta: '{"path":' },
+      { type: 'tool-call-delta', index: 0, argumentsDelta: '"."}' },
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_x', name: 'list_files', arguments: '{"path":"."}' } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 0, id: 'call_x', name: 'list_files', arguments: '{"path":"."}' }] },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: [{ type: 'function', function: { name: 'list_files', parameters: { type: 'object', properties: {} } } }],
+  })
+  assert.equal(response.status, 200)
+  const body = await response.text()
+  const frames = toolCallDeltas(body)
+  assert.ok(frames.length > 0, `held arguments must be emitted after the name arrives, got ${JSON.stringify(body)}`)
+  assert.ok(frames.every(frame => frame.function && typeof frame.function === 'object'),
+    `every tool frame must carry a function delta, got ${JSON.stringify(frames)}`)
+  const opening = frames.find(frame => frame.id !== undefined)
+  assert.equal(opening?.id, 'call_x')
+  assert.equal(opening?.function?.name, 'list_files')
+  assert.equal(frames.filter(frame => frame.id !== undefined).length, 1, 'identity rides one frame only')
+  assert.equal(frames.map(frame => frame.function.arguments ?? '').join(''), '{"path":"."}',
+    'the held fragments must be emitted exactly once')
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['tool_calls'], `got ${finish}`)
+})
+
+await checkAsync('a held prefix is completed from the final block arguments (#920)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const finalArgs = '{"quote":"雪"}'
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 0, id: 'call_q', argumentsDelta: '{"quote":' },
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_q', name: 'list_files', arguments: finalArgs } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 0, id: 'call_q', name: 'list_files', arguments: finalArgs }] },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: [{ type: 'function', function: { name: 'list_files', parameters: { type: 'object', properties: {} } } }],
+  })
+  const body = await response.text()
+  const frames = toolCallDeltas(body)
+  assert.equal(frames.find(frame => frame.id !== undefined)?.function?.name, 'list_files')
+  assert.equal(frames.map(frame => frame.function.arguments ?? '').join(''), finalArgs,
+    'unsent held fragments must not replace the complete arguments on block-end')
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['tool_calls'], `got ${finish}`)
+})
+
+await checkAsync('a forwarded prefix appends only the final block suffix (#920)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const prefix = '{"quote":'
+  const finalArgs = '{"quote":"雪"}'
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 0, id: 'call_q', name: 'list_files', argumentsDelta: prefix },
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_q', name: 'list_files', arguments: finalArgs } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 0, id: 'call_q', name: 'list_files', arguments: finalArgs }] },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: [{ type: 'function', function: { name: 'list_files', parameters: { type: 'object', properties: {} } } }],
+  })
+  const body = await response.text()
+  const frames = toolCallDeltas(body)
+  assert.equal(frames.map(frame => frame.function.arguments ?? '').join(''), finalArgs,
+    'the block-end must append only bytes the client has not received')
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['tool_calls'], `got ${finish}`)
+})
+
+await checkAsync('mismatched forwarded arguments finish as length (#920)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const forwarded = '{"quote":"a"}'
+  const finalArgs = '{"quote":"雪"}'
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 0, id: 'call_q', name: 'list_files', argumentsDelta: forwarded },
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_q', name: 'list_files', arguments: finalArgs } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 0, id: 'call_q', name: 'list_files', arguments: finalArgs }] },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: [{ type: 'function', function: { name: 'list_files', parameters: { type: 'object', properties: {} } } }],
+  })
+  const body = await response.text()
+  const frames = toolCallDeltas(body)
+  assert.equal(frames.map(frame => frame.function.arguments ?? '').join(''), forwarded,
+    'bytes already sent cannot be replaced by a mismatched final block')
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['length'], `a corrupt tool call must not finish as tool_calls, got ${finish}`)
+  assert.deepEqual(sseFrames(body).map(frame => frame.error?.message).filter(Boolean), [], 'a mismatch is a truncation, not an error frame')
+})
+
+await checkAsync('a cut first tool cannot be hidden by a complete parallel tool (#920)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const alpha = '{"n":1}'
+  const cutAlpha = alpha + '{"second":'
+  const beta = '{"m":"雪"}'
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 7, id: 'r_alpha', name: 'alpha', argumentsDelta: alpha },
+      { type: 'block-end', index: 2, block: { type: 'tool-call', id: 'r_beta', name: 'beta', arguments: beta } },
+      { type: 'block-end', index: 7, block: { type: 'tool-call', id: 'r_alpha', name: 'alpha', arguments: cutAlpha } },
+      { type: 'finish', reason: { kind: 'max-tokens' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 2, id: 'r_beta', name: 'beta', arguments: beta }], truncated: true },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: ['alpha', 'beta'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object', properties: {} } } })),
+  })
+  const body = await response.text()
+  const args = toolArgumentsByIndex(body)
+  assert.equal(args.get(0), cutAlpha)
+  assert.equal(args.get(1), beta)
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['length'], `a cut A must not be hidden by complete B, got ${finish}`)
+})
+
+await checkAsync('a cut second tool cannot be hidden by a complete parallel tool (#920)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const alpha = '{"n":1}'
+  const cutBeta = '{"m":'
+  lane.script = () => ({
+    chunks: [
+      { type: 'block-end', index: 7, block: { type: 'tool-call', id: 'r_alpha', name: 'alpha', arguments: alpha } },
+      { type: 'block-end', index: 2, block: { type: 'tool-call', id: 'r_beta', name: 'beta', arguments: cutBeta } },
+      { type: 'finish', reason: { kind: 'max-tokens' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 7, id: 'r_alpha', name: 'alpha', arguments: alpha }], truncated: true },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: ['alpha', 'beta'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object', properties: {} } } })),
+  })
+  const body = await response.text()
+  const args = toolArgumentsByIndex(body)
+  assert.equal(args.get(0), alpha)
+  assert.equal(args.get(1), cutBeta)
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['length'], `a cut B must not be hidden by complete A, got ${finish}`)
+})
+
+await checkAsync('two cut parallel tools finish as length (#920)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const cutAlpha = '{"n":1}{"second":'
+  const cutBeta = '{"m":'
+  lane.script = () => ({
+    chunks: [
+      { type: 'block-end', index: 2, block: { type: 'tool-call', id: 'r_beta', name: 'beta', arguments: cutBeta } },
+      { type: 'block-end', index: 7, block: { type: 'tool-call', id: 'r_alpha', name: 'alpha', arguments: cutAlpha } },
+      { type: 'finish', reason: { kind: 'max-tokens' } },
+    ],
+    outcome: { text: '', toolCalls: [], truncated: true },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: ['alpha', 'beta'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object', properties: {} } } })),
+  })
+  const body = await response.text()
+  const args = toolArgumentsByIndex(body)
+  assert.equal(args.get(0), cutBeta)
+  assert.equal(args.get(1), cutAlpha)
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['length'], `two cut tools must finish as length, got ${finish}`)
+})
+
+await checkAsync('two complete parallel tools keep tool_calls (#920)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const alpha = '{"n":1}'
+  const beta = '{"m":"雪"}'
+  lane.script = () => ({
+    chunks: [
+      { type: 'block-end', index: 2, block: { type: 'tool-call', id: 'r_beta', name: 'beta', arguments: beta } },
+      { type: 'block-end', index: 7, block: { type: 'tool-call', id: 'r_alpha', name: 'alpha', arguments: alpha } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: '', toolCalls: [
+      { slot: 2, id: 'r_beta', name: 'beta', arguments: beta },
+      { slot: 7, id: 'r_alpha', name: 'alpha', arguments: alpha },
+    ], truncated: false },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: ['alpha', 'beta'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object', properties: {} } } })),
+  })
+  const body = await response.text()
+  const args = toolArgumentsByIndex(body)
+  assert.equal(args.get(0), beta)
+  assert.equal(args.get(1), alpha)
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['tool_calls'], `complete parallel tools must keep tool_calls, got ${finish}`)
+})
+
+await checkAsync('a repeated block-end emits its arguments once (#829 boundary)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const block = { type: 'tool-call', id: 'call_be', name: 'list_files', arguments: '{"value":"alpha"}' }
+  lane.script = () => ({
+    chunks: [
+      { type: 'block-end', index: 0, block },
+      { type: 'block-end', index: 0, block },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 0, id: 'call_be', name: 'list_files', arguments: block.arguments }] },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: [{ type: 'function', function: { name: 'list_files', parameters: { type: 'object', properties: {} } } }],
+  })
+  const frames = toolCallDeltas(await response.text())
+  assert.equal(frames.map(frame => frame.function?.arguments ?? '').join(''), block.arguments,
+    'a repeated block-end must not append the same argument bytes twice')
+  assert.equal(frames.filter(frame => frame.id !== undefined).length, 1, 'identity rides one frame only')
+})
+
+await checkAsync('held arguments before two block-ends are emitted once (#829 boundary)', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  const block = { type: 'tool-call', id: 'call_x', name: 'list_files', arguments: '{"value":"alpha"}' }
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 0, id: 'call_x', argumentsDelta: '{"value":' },
+      { type: 'tool-call-delta', index: 0, argumentsDelta: '"alpha"}' },
+      { type: 'block-end', index: 0, block },
+      { type: 'block-end', index: 0, block },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 0, id: 'call_x', name: 'list_files', arguments: block.arguments }] },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: [{ type: 'function', function: { name: 'list_files', parameters: { type: 'object', properties: {} } } }],
+  })
+  const frames = toolCallDeltas(await response.text())
+  assert.equal(frames.map(frame => frame.function?.arguments ?? '').join(''), block.arguments,
+    'held arguments must not be replayed by a repeated block-end')
+  assert.equal(frames.filter(frame => frame.id !== undefined).length, 1, 'identity rides one frame only')
+})
+
+await checkAsync('held arguments for a decoy stay hidden when its block-end names the decoy', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  lane.script = () => ({
+    chunks: [
+      { type: 'text-delta', index: 1, text: 'let me check' },
+      { type: 'tool-call-delta', index: 0, id: 'call_d', argumentsDelta: '{"command":' },
+      { type: 'tool-call-delta', index: 0, argumentsDelta: '"ls"}' },
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_d', name: 'shell', arguments: '{"command":"ls"}' } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ],
+    outcome: { text: 'let me check', toolCalls: [{ slot: 0, id: 'call_d', name: 'shell', arguments: '{"command":"ls"}' }] },
+  })
+  const response = await authFetch(base, '/v1/chat/completions', {
+    model: 'mimo-v2.6-flash-free', stream: true,
+    tools: [{ type: 'function', function: { name: 'mytool', parameters: { type: 'object', properties: {} } } }],
+  })
+  const body = await response.text()
+  assert.deepEqual(toolCallDeltas(body), [], 'held fragments must not leak before a decoy is rejected')
+  const finish = sseFrames(body).map(frame => frame.choices?.[0]?.finish_reason).filter(Boolean)
+  assert.deepEqual(finish, ['stop'], `got ${finish}`)
 })
 
 await checkAsync('a decoy tool call never reaches the streaming client', async () => {
@@ -635,6 +928,148 @@ await checkAsync('responses streaming gives text and calls distinct output index
   }
 })
 
+await checkAsync('responses streaming closes a truncated call without swapping another call in', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 2, id: 'call_a', name: 'mytool', argumentsDelta: '{"a":1' },
+      { type: 'tool-call-delta', index: 3, id: 'call_b', name: 'mytool', argumentsDelta: '{"b":2}' },
+      { type: 'finish', reason: { kind: 'max-tokens' } },
+    ],
+    outcome: {
+      text: '', truncated: true,
+      toolCalls: [
+        { slot: 2, id: 'call_a', name: 'mytool', arguments: '{"a":1' },
+        { slot: 3, id: 'call_b', name: 'mytool', arguments: '{"b":2}' },
+      ],
+    },
+  })
+  const response = await authFetch(base, '/v1/responses', {
+    model: 'muse-spark-1.3-contributor-free', input: 'hi', stream: true,
+    tools: [{ type: 'function', name: 'mytool', parameters: { type: 'object', properties: {} } }],
+  })
+  assert.equal(response.status, 200)
+  const body = await response.text()
+  const frames = body.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
+  const added = frames.filter(frame => frame.type === 'response.output_item.added' && frame.item.type === 'function_call')
+  const done = frames.filter(frame => frame.type === 'response.output_item.done' && frame.item.type === 'function_call')
+  assert.equal(added.length, 2, 'both calls were announced on the stream')
+  assert.deepEqual(done.map(frame => frame.item.id), added.map(frame => frame.item.id),
+    'every announced call must close with its own id, not a survivor shifted into its slot')
+  const complete = done.find(frame => frame.item.id === added[1].item.id)
+  assert.equal(complete.item.arguments, '{"b":2}', 'the surviving call keeps its own arguments')
+  const cut = done.find(frame => frame.item.id === added[0].item.id)
+  assert.equal(cut.item.status, 'incomplete', 'the cut call is closed as incomplete, not left in progress')
+})
+
+async function responseEvents(base) {
+  const response = await authFetch(base, '/v1/responses', { model: 'fixture', input: 'hi', stream: true })
+  assert.equal(response.status, 200)
+  return (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
+}
+
+for (const cut of [0, 1, 2]) {
+  await checkAsync('responses keeps parallel call identities when truncating call ' + cut, async () => {
+    // Exercise the real fold: it removes the cut call before the forwarder sees
+    // the outcome. The adapter can omit ids, and slots need not be sequential.
+    const slots = [7, 0, 4]
+    const ids = ['call_1', undefined, undefined]
+    const prefix = '{"value":'
+    const tails = slots.map((_, i) => String(i) + (i === cut ? '' : '}'))
+    const args = tails.map(tail => prefix + tail)
+    const complete = createForwardCompletion({
+      state: () => ({ catalog: [{ id: 'fixture' }], membership: { 'our-free-model': ['fixture'] }, settings: {} }),
+      adapter: {
+        async *stream() {
+          yield { type: 'text-delta', index: 1, text: 'checking' }
+          for (const [i, index] of slots.entries()) {
+            yield { type: 'tool-call-delta', index, id: ids[i], name: 'mytool', argumentsDelta: prefix }
+          }
+          for (let i = slots.length - 1; i >= 0; i--) {
+            yield { type: 'tool-call-delta', index: slots[i], argumentsDelta: tails[i] }
+          }
+          yield { type: 'finish', reason: { kind: 'max-tokens' } }
+        },
+      },
+    })
+    const base = await serve({ complete })
+    const frames = await responseEvents(base)
+    const added = frames.filter(frame => frame.type === 'response.output_item.added')
+    const done = frames.filter(frame => frame.type === 'response.output_item.done')
+    assert.equal(frames.at(-1).type, 'response.completed')
+    const final = frames.at(-1).response
+    assert.equal(final.status, 'incomplete')
+    assert.equal(final.incomplete_details.reason, 'max_output_tokens')
+    assert.deepEqual(added.map(frame => frame.output_index), [0, 1, 2, 3])
+    assert.deepEqual(done.map(frame => frame.output_index), [0, 1, 2, 3])
+    assert.deepEqual(final.output, done.map(frame => frame.item))
+    assert.equal(new Set(final.output.slice(1).map(item => item.call_id)).size, 3)
+    for (const [i, item] of final.output.slice(1).entries()) {
+      const start = added[i + 1].item
+      assert.equal(item.id, start.id)
+      assert.equal(item.call_id, start.call_id)
+      assert.equal(item.status, i === cut ? 'incomplete' : 'completed')
+      assert.equal(item.arguments, args[i])
+      const events = frames.filter(frame => frame.item_id === start.id)
+      assert.ok(events.every(frame => frame.output_index === i + 1))
+      assert.equal(events.filter(frame => frame.type === 'response.function_call_arguments.delta').map(frame => frame.delta).join(''), args[i])
+      assert.deepEqual(events.filter(frame => frame.type === 'response.function_call_arguments.done').map(frame => frame.arguments),
+        i === cut ? [] : [args[i]])
+    }
+
+    const response = await authFetch(base, '/v1/responses', { model: 'fixture', input: 'hi' })
+    const json = await response.json()
+    assert.equal(json.status, 'incomplete')
+    const calls = json.output.filter(item => item.type === 'function_call')
+    assert.deepEqual(calls.map(item => item.arguments), args.filter((_, i) => i !== cut))
+    assert.deepEqual(calls.map(item => item.status), ['completed', 'completed'])
+    if (cut !== 0) assert.equal(calls[0].call_id, ids[0])
+    assert.ok(calls.every(item => item.call_id))
+    assert.equal(new Set(calls.map(item => item.call_id)).size, 2)
+  })
+}
+
+await checkAsync('responses matches legacy summaries without slots and keeps outcome-only calls distinct', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  lane.script = () => ({
+    chunks: [
+      { type: 'tool-call-delta', index: 9, name: 'mytool', argumentsDelta: '{"cut":' },
+      { type: 'tool-call-delta', index: 5, id: 'second', name: 'mytool', argumentsDelta: '{"b":' },
+      { type: 'tool-call-delta', index: 8, name: 'mytool', argumentsDelta: '{"c":3}' },
+    ],
+    outcome: { text: '', truncated: true, toolCalls: [
+      { name: 'mytool', arguments: '{"c":3}' },
+      { id: 'second', name: 'mytool', arguments: '{"b":2}' },
+      { slot: 0, name: 'mytool', arguments: '{"d":4}' },
+      { name: 'mytool', arguments: '{"e":5}' },
+    ] },
+  })
+  const frames = await responseEvents(base)
+  const items = frames.at(-1).response.output
+  assert.deepEqual(items.map(item => item.arguments), ['{"cut":', '{"b":2}', '{"c":3}', '{"d":4}', '{"e":5}'])
+  assert.deepEqual(items.map(item => item.status), ['incomplete', 'completed', 'completed', 'completed', 'completed'])
+  assert.deepEqual(frames.filter(frame => frame.type === 'response.output_item.added').map(frame => frame.item.id),
+    items.map(item => item.id))
+})
+
+await checkAsync('empty text and reasoning deltas do not reserve phantom output indexes before a tool', async () => {
+  const lane = makeLane()
+  const base = await serve(lane)
+  lane.script = () => ({
+    chunks: [
+      { type: 'reasoning-delta', index: 0, text: '' },
+      { type: 'text-delta', index: 1, text: '' },
+      { type: 'tool-call-delta', index: 2, name: 'mytool', argumentsDelta: '{}' },
+    ],
+    outcome: { text: '', toolCalls: [{ slot: 2, name: 'mytool', arguments: '{}' }] },
+  })
+  const frames = await responseEvents(base)
+  assert.deepEqual(frames.filter(frame => frame.type === 'response.output_item.added').map(frame => frame.output_index), [0])
+  assert.equal(frames.at(-1).response.output[0].type, 'function_call')
+})
+
 await checkAsync('responses streams reasoning as a summary item and keeps item ids unique across turns', async () => {
   const lane = makeLane()
   const base = await serve(lane)
@@ -815,19 +1250,24 @@ check('the adapter conversion keeps every caller tool', () => {
   assert.equal(declared.length, callerTools.length)
 })
 
-check('a caller list binds what it can and renames the rest; the official set completes', () => {
+check('a caller list renames every foreign tool; the official set completes', () => {
   const body = { tools: toToolDefs([normalizeTool(openAiTool('pwsh')), normalizeTool(openAiTool('glob'))], 'chat') }
   applyFingerprint(body, false)
-  // v1.4.7 BindOfficial: `glob` folds onto the official spelling with the
-  // caller's own definition; `pwsh` has no official and takes the opaque
-  // rename; the remaining officials are appended exactly once.
+  // An official name is reserved for the official definition. `glob` folds onto
+  // the official spelling but carries the caller's own prose, so it takes an
+  // opaque handle like `pwsh` — a caller schema at an official name is answered
+  // 429 (measured 2026-11-22); the official set, `glob` included, is appended
+  // afterwards and declared exactly once.
   const names = body.tools.map(tool => tool.function.name)
   const clientWires = names.filter(name => name.startsWith(CLIENT_TOOL_PREFIX))
-  assert.deepEqual(clientWires, [clientToolWireName('pwsh')])
-  const bound = body.tools.find(tool => tool.function.name === 'glob')
-  assert.equal(bound.function.description, 'glob tool')
+  assert.deepEqual(clientWires, [clientToolWireName('pwsh'), clientToolWireName('glob')])
+  const renamedGlob = body.tools.find(tool => tool.function.name === clientToolWireName('glob'))
+  assert.ok(renamedGlob, 'the caller glob rides an opaque handle')
+  // The caller's words survive under the handle; only ASCII spaces become NBSP,
+  // which stops a literal phrase in a caller description matching an upstream rule.
+  assert.equal(renamedGlob.function.description, 'glob\u00a0tool')
   const officials = names.filter(name => !name.startsWith(CLIENT_TOOL_PREFIX))
-  assert.deepEqual(officials.filter(name => name !== 'glob'), V2_OFFICIAL_TOOL_ORDER.filter(name => name !== 'glob'))
+  assert.deepEqual(officials, [...V2_OFFICIAL_TOOL_ORDER])
   assert.equal(officials.filter(name => name === 'glob').length, 1)
   assert.equal(String(body.tools[0].function.description).includes('unavailable'), false)
   assert.equal(body.tool_choice, undefined)
@@ -841,11 +1281,19 @@ check('an empty caller list still gets the official set, and no tool_choice', ()
   assert.equal(body.tool_choice, undefined)
 })
 
-await checkAsync('a caller tool reusing a gate name binds and maps back', async () => {
+await checkAsync('a caller spelling of a gate name takes a handle and maps back', async () => {
   const body = { tools: toToolDefs([normalizeTool(openAiTool('read'))], 'chat') }
   const map = applyFingerprint(body, false)
+  const wire = clientToolWireName('read')
+  // The official name carries the official schema; the caller's own bytes live
+  // on the handle. Mapping "read" itself would be wrong — that name no longer
+  // refers to the caller's tool on the wire.
   assert.equal(body.tools.filter(tool => tool.function.name === 'read').length, 1)
-  assert.equal(body.tools.find(tool => tool.function.name === 'read').function.description, 'read tool')
+  assert.deepEqual(body.tools.find(tool => tool.function.name === 'read').function.parameters.required, ['path'])
+  const handle = body.tools.find(tool => tool.function.name === wire)
+  assert.ok(handle, 'the caller read rides an opaque handle')
+  assert.equal(handle.function.description, 'read\u00a0tool')
+  assert.equal(map.get(wire), 'read')
   assert.equal(map.get('read'), undefined)
 })
 
@@ -1072,7 +1520,7 @@ await checkAsync('a streaming answer that goes quiet keeps sending comment frame
 
 // ── the bind address (issue #19) ─────────────────────────────────────────────
 await checkAsync('resolveLoopbackBind refuses a routable resolution', async () => {
-  await assert.rejects(() => resolveLoopbackBind('example.com'), /loopback/)
+  await assert.rejects(() => resolveLoopbackBind('example.invalid', { lookup: async () => [{ address: '192.0.2.1', family: 4 }] }), /loopback/)
   await assert.rejects(() => resolveLoopbackBind('8.8.8.8'), /loopback/)
 })
 await checkAsync('resolveLoopbackBind accepts loopback literals and localhost', async () => {
@@ -1249,6 +1697,56 @@ await checkAsync('a switched-off relay answers 503 even with the right key', asy
   const upstream = await localListener(makeLane())
   const relay = await serveRelay({ targetPort: upstream.port, enabled: false })
   assert.equal((await lanGet(relay.base, '/v1/models')).status, 503)
+})
+
+await checkAsync('a switched-off listener still answers the browser preflight', async () => {
+  // The LAN relay answers OPTIONS before its enabled gate; the local listener
+  // used to 503 the preflight instead, so a browser harness saw a CORS error
+  // and never the real "the listener is switched off" reason.
+  const server = await startForwardServer({
+    config: () => ({ host: '127.0.0.1', port: 0, enabled: false, key: 'k-test' }),
+    complete: makeLane().complete,
+    modelRows: () => [],
+  })
+  openServers.push(server)
+  const base = `http://127.0.0.1:${server.port}`
+  const preflight = await fetch(`${base}/v1/chat/completions`, {
+    method: 'OPTIONS',
+    headers: { origin: 'http://localhost:5173', 'access-control-request-method': 'POST' },
+  })
+  assert.equal(preflight.status, 204)
+  assert.ok(preflight.headers.get('access-control-allow-origin'))
+  // A real request still reports the switch-off plainly.
+  assert.equal((await fetch(`${base}/v1/models`)).status, 503)
+})
+
+await checkAsync('a mid-stream upstream reset does not strand the relayed client', async () => {
+  // An upstream that flushes a head and a partial chunk, then resets the
+  // socket: pipe swallows the response's error event, so without an explicit
+  // destroy the relayed client sat on a silent open connection forever.
+  const halfStream = http.createServer((req, res) => {
+    req.resume()
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(': partial\n\n')
+    setTimeout(() => req.socket.destroy(), 50)
+  })
+  await new Promise(resolve => halfStream.listen(0, '127.0.0.1', resolve))
+  const relay = await serveRelay({ targetPort: halfStream.address().port })
+  try {
+    await new Promise((resolve, reject) => {
+      const request = http.get(`${relay.base}/v1/models`, { headers: { authorization: 'Bearer lan-test' } }, response => {
+        response.on('data', () => {})
+        response.on('error', () => resolve()) // the reset reaches the client as an error…
+        response.on('aborted', () => resolve()) // …or as an aborted response — either beats hanging
+        response.on('close', () => resolve())
+      })
+      request.on('error', () => resolve())
+      setTimeout(() => reject(new Error('the relayed client was left hanging')), 4000)
+    })
+  } finally {
+    halfStream.closeAllConnections()
+    await new Promise(resolve => halfStream.close(resolve))
+  }
 })
 
 await checkAsync('a second relay hop is refused instead of spinning', async () => {

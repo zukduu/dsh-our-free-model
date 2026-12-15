@@ -130,8 +130,8 @@ check('a rung the plugin does not declare is recorded as the default it became',
 // channels use. A model with no declared set keeps the ladder untouched.
 const DS = catalog('deepseek-v4.1-flash-free')
 const GLM = catalog('glm-5.3-flash-free')
-check('the served capacity is the measured 1M window, not the published floor', DS.contextWindow, 1048576)
-check('and the same for glm', GLM.contextWindow, 1048576)
+check('the free lane advertises the safe session window for compaction', DS.contextWindow, 200000)
+check('and the same for glm', GLM.contextWindow, 200000)
 check('deepseek declares its own level menu', DS.efforts, ['disabled', 'low', 'high', 'max'])
 check('glm declares only the levels it honours — no Off rung', GLM.efforts, ['low', 'high', 'max'])
 check('glm therefore cannot be told to stop thinking', GLM.canDisableThinking, false)
@@ -149,8 +149,8 @@ check('the off rung maps to the wire value that switches thinking off',
 // A menu model's level is the wire control, so its ceiling is the capacity —
 // bounded here only by the plugin default the test passes in (32768), never by
 // a ladder rung (which would have cut it to 2048/8192).
-check('a menu model is not cut to a ladder rung', budgetFor('low', DS, undefined, DEFAULTS), DEFAULTS)
-check('and with no fallback it spends the whole measured capacity', budgetFor('low', DS, undefined, undefined), 384000)
+check('a menu model is not cut to a ladder rung', budgetFor('low', DS, undefined, DEFAULTS), 32000)
+check('and with no fallback it respects the free serving-lane ceiling', budgetFor('low', DS, undefined, undefined), 32000)
 
 {
   const records2 = []
@@ -216,6 +216,60 @@ check('and with no fallback it spends the whole measured capacity', budgetFor('l
     const text = chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
     check('ordinary markup passes untouched', text, '普通 <div> 标签和结尾的孤立 < 保留')
   })()
+  for (const prefix of ['<', '<｜', '<｜DS', '<｜DSML｜']) {
+    for (const leading of ['', 'the answer is 5 ']) {
+      for (const reasoning of ['', 'thinking first']) {
+        const frames = [
+          ...(reasoning ? [JSON.stringify({ choices: [{ delta: { reasoning_content: reasoning } }] })] : []),
+          JSON.stringify({ choices: [{ delta: { content: leading + prefix } }] }),
+          JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+        ]
+        const chunks = []
+        const states = []
+        const stream = readStream(frames, 'chat', new Map(), undefined, { onState: state => states.push(state) })
+        let terminal
+        for (;;) {
+          const next = await stream.next()
+          if (next.done) { terminal = next.value; break }
+          chunks.push(next.value)
+        }
+        const label = `EOF prefix ${JSON.stringify(prefix)} with text=${!!leading}, reasoning=${!!reasoning}`
+        check(`${label}: visible deltas`, chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text).join(''), leading + prefix)
+        check(`${label}: assembled block`, chunks.find(chunk => chunk.type === 'block-end' && chunk.block?.type === 'text')?.block.text, leading + prefix)
+        check(`${label}: sawText`, terminal.sawText, true)
+        check(`${label}: answerText`, terminal.answerText, leading + prefix)
+        check(`${label}: published sawText`, states.at(-1).sawText, true)
+        check(`${label}: one text block`, chunks.filter(chunk => chunk.type === 'block-start' && chunk.blockType === 'text').length, 1)
+      }
+    }
+  }
+  for (const tail of ['<｜DSML｜ calls', '<｜DSML｜invoke name="tool"']) {
+    const frames = [JSON.stringify({ choices: [{ delta: { content: tail } }] }), JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })]
+    const chunks = []
+    const states = []
+    for await (const chunk of readStream(frames, 'chat', new Map(), undefined, { onState: state => states.push(state) })) chunks.push(chunk)
+    check(`unfinished DSML control tail ${tail} is dropped`, chunks.length, 0)
+    check(`unfinished DSML control tail ${tail} never marks sawText`, states.at(-1).sawText, false)
+    check(`unfinished DSML control tail ${tail} never fills answerText`, states.at(-1).answerText, '')
+  }
+  {
+    const frames = [JSON.stringify({ choices: [{ delta: { content: 'abc<' } }] }), JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })]
+    const states = []
+    for await (const chunk of readStream(frames, 'chat', new Map(), undefined, { checkpointLimit: 3, onState: state => states.push(state) })) void chunk
+    check('EOF spill respects the answer checkpoint cap', states.at(-1).answerText, 'abc')
+  }
+  for (const [wire, frames] of [
+    ['messages', [{ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: '<' } }, { type: 'message_stop' }]],
+    ['responses', [{ type: 'response.output_text.delta', output_index: 2, delta: '<' }, { type: 'response.completed' }]],
+  ]) {
+    const chunks = []
+    const states = []
+    for await (const chunk of readStream(frames.map(frame => JSON.stringify(frame)), wire, new Map(), undefined, { onState: state => states.push(state) })) chunks.push(chunk)
+    check(`${wire} EOF prefix opens its original text slot`, chunks.filter(chunk => chunk.type === 'block-start' && chunk.blockType === 'text').length, 1)
+    check(`${wire} EOF prefix closes intact`, chunks.find(chunk => chunk.type === 'block-end' && chunk.block?.type === 'text')?.block.text, '<')
+    check(`${wire} EOF prefix marks sawText`, states.at(-1).sawText, true)
+    check(`${wire} EOF prefix fills answerText`, states.at(-1).answerText, '<')
+  }
 }
 
 await stub.close()

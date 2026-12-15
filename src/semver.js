@@ -7,7 +7,18 @@
 
 /** Parse `1.2.3` / `1.2.3-rc.4` into a comparable tuple; `null` when malformed. */
 export function parseVersion(value) {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([\w.]+))?$/.exec(String(value ?? '').trim())
+  // The pre-release charset is the semver one: [0-9A-Za-z-], dot-separated
+  // identifiers. `\w` alone missed the hyphen (`1.2.3-alpha-1` failed to parse
+  // and compareVersions fell back to byte order, which sorts a pre-release
+  // *after* its release), and it wrongly accepted `_`.
+  //
+  // Build metadata (`+sha.abc123`) is matched so a version carrying it still
+  // parses, and then dropped: semver §10 gives it no part in precedence, so
+  // `1.2.3+7` and `1.2.3` are the same version. Refusing it made a manifest
+  // version unparseable ("is not a valid semver"), and comparing it by byte
+  // order answered "newer", which defeated the updater's already-installed
+  // check for every rebuild of one version.
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(String(value ?? '').trim())
   if (match === null) return null
   const pre = match[4] === undefined ? null : match[4].split('.')
   return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), pre }

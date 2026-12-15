@@ -14,6 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { startEgressRelay, egressFetch, egressActive, renderMihomoConfig, findMihomoBinary, outletLabel, readOutletSelection } from '../src/egress.js'
+import { directFetch } from '../src/eac.js'
 
 let checks = 0
 let failures = 0
@@ -337,6 +338,18 @@ async function main() {
   // 2 — config rendering carries the subscription, health-check and group.
   const yaml = renderMihomoConfig({ subscription: 'https://example.com/s/tok', mixedPort: 33001, apiPort: 33002, secret: 'shh', logFile: 'C:/x/m.log' })
   check(yaml.includes('type: http') && yaml.includes('https://example.com/s/tok'), 'provider carries the subscription url')
+  check(yaml.includes('    interval: 86400'), 'old settings retain the 24-hour subscription refresh default (#558)')
+  for (const interval of [60, 3600, 604800]) {
+    const custom = renderMihomoConfig({ subscription: 'https://example.com/sub', subscriptionIntervalSeconds: interval, mixedPort: 1, apiPort: 2, secret: 'fixture' })
+    check(custom.includes(`    interval: ${interval}\n    path:`), `subscription refresh accepts ${interval} seconds`)
+    check(custom.includes('      interval: 300'), 'subscription refresh does not change health checks')
+  }
+  for (const interval of [null, '3600', 0, 59, 604801, 60.5, NaN, Infinity, '60\nrules: []']) {
+    let rejected = false
+    try { renderMihomoConfig({ subscription: 'https://example.com/sub', subscriptionIntervalSeconds: interval, mixedPort: 1, apiPort: 2, secret: 'fixture' }) }
+    catch (error) { rejected = error instanceof RangeError }
+    check(rejected, `invalid refresh interval ${String(interval)} is rejected before config rendering`)
+  }
   check(yaml.includes('expected-status: 204') && yaml.includes('generate_204'), 'health-check prunes non-204 (429) nodes')
   check(yaml.includes('type: url-test') && yaml.includes('- MATCH,ofm-outlet'), 'group is url-test and rules route through it')
   check(yaml.includes('mixed-port: 33001') && yaml.includes('external-controller: 127.0.0.1:33002'), 'ports land in the config')
@@ -410,6 +423,14 @@ async function main() {
   check(echoJson.headers?.['x-ofm-egress-target'] === undefined, 'the target header stops at the relay')
   check(echoJson.headers?.['x-ofm-egress-key'] === undefined, 'the relay key stops at the relay too')
   check(socks5a.server.lastTarget.host === '127.0.0.1' && socks5a.server.lastTarget.port === targetPort, 'socks5 dialed the real target')
+  const lastSocksDial = socks5a.server.lastTarget
+  const eacBody = '{ "eac": "fixture" }'
+  const eacEcho = await directFetch(`${base}/eac-socks5`, {
+    method: 'POST', body: eacBody, headers: { 'x-synthetic-signature': 'unchanged' },
+  })
+  const eacJson = await eacEcho.json()
+  check(socks5a.server.lastTarget !== lastSocksDial, 'EAC uses the selected SOCKS5 outlet')
+  check(eacJson.body === eacBody && eacJson.headers['x-synthetic-signature'] === 'unchanged', 'EAC keeps its signed bytes and headers through SOCKS5')
 
   // 原生 Request 与 URL 调用一样保留请求体、路径和认证头。
   const requestBody = '{ "request": true, "spacing": "preserved" }'
@@ -471,6 +492,11 @@ async function main() {
   const viaSocksH = await egressFetch(`${base}/h`)
   check(viaSocksH.status === 200, 'socks5h outlet serves the request')
   check(socks5b.server.lastTarget?.atyp === 0x03, 'socks5h sends the hostname to the proxy')
+  const lastSocksHDial = socks5b.server.lastTarget
+  const viaEacSocksH = await directFetch(`${base}/eac-socks5h`)
+  await viaEacSocksH.text()
+  check(viaEacSocksH.status === 200 && socks5b.server.lastTarget !== lastSocksHDial && socks5b.server.lastTarget?.atyp === 0x03,
+    'EAC sends the hostname to the selected SOCKS5H outlet')
   stage = 'socks5h close'
   await relay.close()
 
